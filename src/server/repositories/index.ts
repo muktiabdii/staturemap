@@ -7,4 +7,4 @@ export type { ScreeningIdempotencyRecord, InsertScreeningInput, InsertScreeningR
 export { SyncLogRepository } from "./sync/sync-log.repository";
 export type { CreateSyncLogInput, AdminSyncLogItem, AdminSyncLogFilter } from "./sync/sync-log.repository";
 export { SpatialRepository } from "./spatial.repository";
-export type { AdminMapMarker } from "./spatial.repository";
+export type { AdminMapMarker, ResolvedRegion } from "./spatial.repository";

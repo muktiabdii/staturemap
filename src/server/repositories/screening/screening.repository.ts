@@ -252,6 +252,77 @@ export class ScreeningRepository extends BaseRepository<Screening> {
   }
 
   /**
+   * Returns the current regionResolutionStatus of a screening, or null when
+   * the row does not exist. Used by the worker's terminal-failure handler to
+   * decide whether the domain result is already final (RESOLVED/UNRESOLVED).
+   */
+  async findRegionResolutionStatus(
+    screeningId: string
+  ): Promise<"PENDING" | "RESOLVED" | "UNRESOLVED" | "FAILED" | null> {
+    const screening = await this.model.findUnique({
+      where: { screeningId },
+      select: { regionResolutionStatus: true },
+    }) as { regionResolutionStatus: "PENDING" | "RESOLVED" | "UNRESOLVED" | "FAILED" } | null;
+
+    return screening?.regionResolutionStatus ?? null;
+  }
+
+  /**
+   * Saves a successful region resolution on a GPS screening: sets the
+   * resolvedRegionId FK and regionResolutionStatus = RESOLVED.
+   *
+   * Returns false when the screening row no longer exists; true otherwise.
+   * The update is unconditional on current status — deterministic jobId
+   * (gps-{screeningId}) guarantees at most one active job per screening.
+   */
+  async applyResolvedRegion(
+    screeningId: string,
+    resolvedRegionId: string
+  ): Promise<boolean> {
+    const result = await prisma.screening.updateMany({
+      where: { screeningId },
+      data: {
+        resolvedRegionId,
+        regionResolutionStatus: "RESOLVED",
+      },
+    });
+
+    return result.count > 0;
+  }
+
+  /**
+   * Marks a GPS screening as UNRESOLVED — the worker completed successfully
+   * but no VILLAGE boundary contained the point.
+   * Returns false when the screening row no longer exists; true otherwise.
+   */
+  async markRegionUnresolved(screeningId: string): Promise<boolean> {
+    const result = await prisma.screening.updateMany({
+      where: { screeningId },
+      data: {
+        regionResolutionStatus: "UNRESOLVED",
+      },
+    });
+
+    return result.count > 0;
+  }
+
+  /**
+   * Marks a GPS screening's region resolution as FAILED — the worker itself
+   * failed to process the job (error_code = WORKER_PROCESSING_FAILED).
+   * Returns false when the screening row no longer exists; true otherwise.
+   */
+  async markRegionFailed(screeningId: string): Promise<boolean> {
+    const result = await prisma.screening.updateMany({
+      where: { screeningId },
+      data: {
+        regionResolutionStatus: "FAILED",
+      },
+    });
+
+    return result.count > 0;
+  }
+
+  /**
    * Inserts a Screening row and its initial SyncLog atomically in one transaction.
    *
    * - MANUAL: uses Prisma client create; sets resolvedRegionId and RESOLVED status.
@@ -298,7 +369,7 @@ export class ScreeningRepository extends BaseRepository<Screening> {
               requestEntityId: input.screeningId,
               payloadHash,
               screeningId: input.screeningId,
-              childId: input.childId,
+              // childId must be NULL for entity_type=SCREENING per check constraint
               receiptStatus: "ACCEPTED",
               processingStatus,
             },
@@ -349,7 +420,7 @@ export class ScreeningRepository extends BaseRepository<Screening> {
               requestEntityId: input.screeningId,
               payloadHash,
               screeningId: input.screeningId,
-              childId: input.childId,
+              // childId must be NULL for entity_type=SCREENING per check constraint
               receiptStatus: "ACCEPTED",
               processingStatus,
             },

@@ -4,29 +4,44 @@ import { prisma } from "@/src/lib/prisma";
  * SpatialRepository — the ONLY place for raw PostGIS queries ($queryRaw).
  * All queries MUST use tagged-template parameterization, never string concatenation.
  */
+
+// Result of a point-in-polygon region resolution — the region fields the
+// screening resolution process needs (UUID for resolved_region_id FK).
+export type ResolvedRegion = {
+  id: string;
+  regionCode: string;
+  regionName: string;
+};
+
 export class SpatialRepository {
   /**
-   * Returns the region_code of the VILLAGE-level region that contains the point,
-   * or null if no region matches.
+   * Returns the VILLAGE-level region containing the point (lon, lat),
+   * or null if no boundary matches.
+   *
+   * Deterministic tie-break: if overlapping VILLAGE boundaries contain the
+   * point, the region with the lowest region_code wins (ORDER BY region_code
+   * ASC LIMIT 1).
    */
   static async resolveRegion(
     latitude: number,
     longitude: number
-  ): Promise<string | null> {
-    // TODO: implement once administrative_regions table and PostGIS are set up
-    // Example query (do not concatenate — use tagged template):
-    // const result = await prisma.$queryRaw<{ region_code: string }[]>`
-    //   SELECT region_code
-    //   FROM administrative_regions
-    //   WHERE level = 'VILLAGE'
-    //     AND ST_Contains(boundary, ST_SetSRID(ST_MakePoint(${longitude}, ${latitude}), 4326))
-    //   LIMIT 1
-    // `;
-    // return result[0]?.region_code ?? null;
-    void prisma; // keep import used until implementation
-    void latitude;
-    void longitude;
-    return null;
+  ): Promise<ResolvedRegion | null> {
+    const rows = await prisma.$queryRaw<ResolvedRegion[]>`
+      SELECT
+        id,
+        region_code AS "regionCode",
+        region_name AS "regionName"
+      FROM administrative_regions
+      WHERE region_level = 'VILLAGE'
+        AND ST_Contains(
+          boundary,
+          ST_SetSRID(ST_MakePoint(${longitude}, ${latitude}), 4326)
+        )
+      ORDER BY region_code ASC
+      LIMIT 1
+    `;
+
+    return rows[0] ?? null;
   }
 
   /**

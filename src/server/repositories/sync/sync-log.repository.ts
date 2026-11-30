@@ -110,6 +110,64 @@ export class SyncLogRepository extends BaseRepository<SyncLog> {
   }
 
   /**
+   * Marks a SyncLog as PROCESSING and stamps processingStartedAt.
+   * Called by the worker when it picks up a region-resolution job.
+   */
+  async markProcessing(syncLogId: string): Promise<void> {
+    await prisma.syncLog.update({
+      where: { syncLogId },
+      data: {
+        processingStatus: "PROCESSING",
+        processingStartedAt: new Date(),
+      },
+    });
+  }
+
+  /**
+   * Marks a SyncLog as COMPLETED and stamps processingCompletedAt.
+   *
+   * errorCode/errorMessage are optional and only used to record a non-technical
+   * outcome (e.g. REGION_UNRESOLVED when no VILLAGE boundary contains the
+   * GPS point) — the job itself completed without a processing error.
+   */
+  async markCompleted(
+    syncLogId: string,
+    errorCode?: string | null,
+    errorMessage?: string | null
+  ): Promise<void> {
+    await prisma.syncLog.update({
+      where: { syncLogId },
+      data: {
+        processingStatus: "COMPLETED",
+        processingCompletedAt: new Date(),
+        ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+      },
+    });
+  }
+
+  /**
+   * Marks a SyncLog as FAILED with the given error, stamping
+   * processingCompletedAt. Used when the worker itself fails to process a job
+   * (error_code = WORKER_PROCESSING_FAILED per domain-rules §6).
+   */
+  async markFailed(
+    syncLogId: string,
+    errorCode: string,
+    errorMessage?: string | null
+  ): Promise<void> {
+    await prisma.syncLog.update({
+      where: { syncLogId },
+      data: {
+        processingStatus: "FAILED",
+        processingCompletedAt: new Date(),
+        errorCode,
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+      },
+    });
+  }
+
+  /**
    * Paginated SyncLog list for Admin monitoring.
    * Returns technical fields only — no payloadHash or raw entity data.
    */

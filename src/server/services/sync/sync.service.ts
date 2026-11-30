@@ -7,7 +7,7 @@ import {
 } from "@/src/server/repositories";
 import { hashPayload } from "@/src/lib/utils";
 import { pushChildSchema, pushScreeningSchema } from "@/src/server/validators";
-import { regionResolutionQueue } from "@/src/server/queues/region-resolution.queue";
+import { regionResolutionQueue, REGION_RESOLUTION_JOB_OPTIONS } from "@/src/server/queues/region-resolution.queue";
 import type { AuthUser } from "@/src/lib/api-middleware";
 import type { Gender } from "@/src/generated/prisma/client";
 
@@ -428,7 +428,7 @@ export class SyncService {
       await regionResolutionQueue.add(
         "resolve",
         { screeningId, syncLogId, latitude, longitude },
-        { jobId: `gps-${screeningId}` }
+        { jobId: `gps-${screeningId}`, ...REGION_RESOLUTION_JOB_OPTIONS }
       );
       return SyncService.screeningResult(screeningId, "ACCEPTED", "PENDING", null, null);
     } catch {
@@ -482,7 +482,7 @@ export class SyncService {
       await regionResolutionQueue.add(
         "resolve",
         { screeningId, syncLogId, latitude, longitude },
-        { jobId: deterministicJobId }
+        { jobId: deterministicJobId, ...REGION_RESOLUTION_JOB_OPTIONS }
       );
 
       // Reset SyncLog from FAILED to PENDING
