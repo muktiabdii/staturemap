@@ -551,7 +551,9 @@ export class SyncService {
         requestEntityId: result.entity_id || result.change_id,
         changeId: result.change_id || null,
         payloadHash,
-        childId: result.entity_id || null,
+        // Only set childId when the child row exists in DB — REJECTED means the
+        // upsert never committed, so the FK would fail.
+        childId: result.receipt_status !== "REJECTED" ? (result.entity_id || null) : null,
         receiptStatus: result.receipt_status,
         processingStatus: result.processing_status,
         errorCode: result.error_code,

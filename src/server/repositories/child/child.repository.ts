@@ -260,8 +260,16 @@ export class ChildRepository extends BaseRepository<Child> {
 
   /**
    * Applies a profile change operation within a transaction:
-   * 1. Inserts a ProfileChangeOperation record (idempotency via changeId PK).
-   * 2. Upserts the Child record (create or update).
+   * 1. Early idempotency check — returns ALREADY_RECEIVED/CONFLICT without a
+   *    transaction if the changeId was already processed.
+   * 2. Inside the transaction: upsert Child first (ProfileChangeOperation has
+   *    a FK to children, so the child row must exist before the change record),
+   *    then insert ProfileChangeOperation.
+   *
+   * Race-condition safety: if two concurrent requests pass the early check
+   * with the same changeId, only one will succeed the INSERT (PK constraint
+   * throws P2002). The loser falls into the catch block, re-reads the existing
+   * record, and returns ALREADY_RECEIVED or CONFLICT — identical to §1 rules.
    *
    * Returns:
    * - "ACCEPTED" if the change was applied.
@@ -269,20 +277,22 @@ export class ChildRepository extends BaseRepository<Child> {
    * - "CONFLICT" if the same changeId with a different payloadHash exists.
    */
   async applyChange(input: ApplyChangeInput): Promise<ApplyChangeResult> {
+    // 1. Early idempotency check — avoids opening a transaction for duplicates
+    const existing = await prisma.profileChangeOperation.findUnique({
+      where: { changeId: input.changeId },
+      select: { payloadHash: true },
+    });
+    if (existing) {
+      return existing.payloadHash === input.payloadHash
+        ? { status: "ALREADY_RECEIVED" }
+        : { status: "CONFLICT" };
+    }
+
     try {
       await prisma.$transaction(async (tx) => {
 
-        // 1. Insert ProfileChangeOperation — changeId is PK, so duplicate throws P2002
-        await tx.profileChangeOperation.create({
-          data: {
-            changeId: input.changeId,
-            childId: input.childId,
-            submittedByUserId: input.submittedByUserId,
-            payloadHash: input.payloadHash,
-          },
-        });
-
-        // 2. Upsert Child
+        // 2. Upsert Child first — ProfileChangeOperation has a FK to children,
+        //    so the child row must exist before the change record is inserted.
         await tx.child.upsert({
           where: { childId: input.childId },
           create: {
@@ -303,27 +313,34 @@ export class ChildRepository extends BaseRepository<Child> {
             updatedByUserId: input.submittedByUserId,
           },
         });
+
+        // 3. Insert ProfileChangeOperation — changeId is PK, duplicate throws P2002
+        await tx.profileChangeOperation.create({
+          data: {
+            changeId: input.changeId,
+            childId: input.childId,
+            submittedByUserId: input.submittedByUserId,
+            payloadHash: input.payloadHash,
+          },
+        });
       });
 
       return { status: "ACCEPTED" };
     } catch (err) {
       if (isUniqueViolation(err)) {
 
-        // changeId already exists — check if the payload is the same or different
-        const existing = await prisma.profileChangeOperation.findUnique({
+        // Race condition: another request inserted the same changeId between our
+        // early check and the transaction — re-read to determine the outcome.
+        const raceExisting = await prisma.profileChangeOperation.findUnique({
           where: { changeId: input.changeId },
           select: { payloadHash: true },
         });
 
-        if (!existing) {
-          throw err;
-        }
+        if (!raceExisting) throw err;
 
-        if (existing.payloadHash === input.payloadHash) {
-          return { status: "ALREADY_RECEIVED" };
-        } else {
-          return { status: "CONFLICT" };
-        }
+        return raceExisting.payloadHash === input.payloadHash
+          ? { status: "ALREADY_RECEIVED" }
+          : { status: "CONFLICT" };
       }
 
       throw err;
