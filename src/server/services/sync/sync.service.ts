@@ -186,7 +186,7 @@ export class SyncService {
         "VALIDATION_ERROR",
         issue?.message ?? "Validasi gagal"
       );
-      await SyncService.writeScreeningLog(authUser.id, result, null, null);
+      await SyncService.writeScreeningLog(authUser.id, result, null);
       return result;
     }
 
@@ -243,7 +243,7 @@ export class SyncService {
         null,
         null
       );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash, item.child_id);
+      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
       return result;
     }
 
@@ -256,7 +256,7 @@ export class SyncService {
         "CHILD_NOT_FOUND",
         "Child profile ditolak dalam batch ini"
       );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash, item.child_id);
+      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
       return result;
     }
 
@@ -270,7 +270,7 @@ export class SyncService {
         "CHILD_NOT_FOUND",
         "Child tidak ditemukan"
       );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash, item.child_id);
+      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
       return result;
     }
     if (child.recordStatus === "INACTIVE") {
@@ -281,7 +281,7 @@ export class SyncService {
         "CHILD_INACTIVE",
         "Child tidak aktif"
       );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash, item.child_id);
+      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
       return result;
     }
 
@@ -296,7 +296,7 @@ export class SyncService {
           "WORK_REGION_NOT_FOUND",
           "Wilayah kerja Nakes tidak ditemukan"
         );
-        await SyncService.writeScreeningLog(authUser.id, result, payloadHash, item.child_id);
+        await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
         return result;
       }
 
@@ -313,7 +313,7 @@ export class SyncService {
               ? "Wilayah manual harus berlevel VILLAGE"
               : "Wilayah manual tidak sesuai wilayah kerja Nakes"
         );
-        await SyncService.writeScreeningLog(authUser.id, result, payloadHash, item.child_id);
+        await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
         return result;
       }
 
@@ -369,7 +369,7 @@ export class SyncService {
         "SERVER_ERROR",
         "Terjadi kesalahan saat menyimpan screening"
       );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash, item.child_id);
+      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
       return result;
     }
 
@@ -569,12 +569,14 @@ export class SyncService {
    * Not called for INSERTED screenings — their log is written atomically in
    * the repository transaction. Called only for non-insert outcomes (REJECTED,
    * CONFLICT, ALREADY_RECEIVED from pre-insert idempotency check).
+   *
+   * childId is always NULL: the check constraint sync_logs_entity_reference_check
+   * requires child_id IS NULL when entity_type = SCREENING.
    */
   private static async writeScreeningLog(
     submittedByUserId: string,
     result: ScreeningItemResult,
-    payloadHash: string | null,
-    childId: string | null
+    payloadHash: string | null
   ): Promise<void> {
     try {
       await syncLogRepo.createLog({
@@ -584,7 +586,7 @@ export class SyncService {
         requestEntityId: result.entity_id,
         payloadHash,
         screeningId: result.receipt_status !== "REJECTED" ? result.entity_id : null,
-        childId,
+        childId: null,
         receiptStatus: result.receipt_status,
         processingStatus: result.processing_status,
         errorCode: result.error_code,
