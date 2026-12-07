@@ -10,7 +10,9 @@ import type { AuthUser } from "@/src/lib/api-middleware";
 export const GET = role(NAKES_ROLES, async (req: NextRequest, _ctx, authUser: AuthUser) => {
   const rawCursor = req.nextUrl.searchParams.get("cursor");
 
-  if (rawCursor !== null) {
+  // Treat missing or empty cursor as initial sync.
+  // Only reject when a non-empty value is provided but cannot be decoded.
+  if (rawCursor) {
     const decoded = PullService.decodeCursor(rawCursor);
     if (decoded === null) {
       return errorResponse("Cursor tidak valid", 400);
