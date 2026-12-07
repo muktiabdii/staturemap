@@ -1,5 +1,5 @@
 import { Queue } from "bullmq";
-import { redis } from "@/src/lib/redis";
+import { redisQueue } from "@/src/lib/redis";
 
 export type RegionResolutionJob = {
   screeningId: string;
@@ -20,5 +20,5 @@ export const REGION_RESOLUTION_JOB_OPTIONS = {
 
 export const regionResolutionQueue = new Queue<RegionResolutionJob>(
   "region-resolution",
-  { connection: redis }
+  { connection: redisQueue }
 );

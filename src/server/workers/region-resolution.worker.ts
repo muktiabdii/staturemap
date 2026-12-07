@@ -1,5 +1,5 @@
 import { Worker } from "bullmq";
-import { redis } from "@/src/lib/redis";
+import { redisWorker } from "@/src/lib/redis";
 import {
   SpatialRepository,
   ScreeningRepository,
@@ -72,7 +72,7 @@ export const regionResolutionWorker = new Worker<RegionResolutionJob>(
     const { screeningId, syncLogId, latitude, longitude } = job.data;
     await processRegionResolution(screeningId, syncLogId, latitude, longitude);
   },
-  { connection: redis, concurrency: 5 }
+  { connection: redisWorker, concurrency: 5 }
 );
 
 // ─── Event listeners ─────────────────────────────────────────────────────────
