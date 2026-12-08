@@ -395,31 +395,48 @@ Operasi yang harus atomik ditulis sebagai method repository dengan `prisma.$tran
 
 ```typescript
 // Di ChildRepository — idempotensi perubahan profil (aturan: docs/domain-rules.md bagian 1)
-async applyChange(input: ApplyChangeInput): Promise<"ACCEPTED" | "ALREADY_RECEIVED" | "CONFLICT"> {
+async applyChange(input: ApplyChangeInput): Promise<ApplyChangeResult> {
+  // 1. Early idempotency check — avoids opening a transaction for duplicates
+  const existing = await prisma.profileChangeOperation.findUnique({
+    where: { changeId: input.changeId },
+    select: { payloadHash: true },
+  });
+  if (existing) {
+    return existing.payloadHash === input.payloadHash
+      ? { status: "ALREADY_RECEIVED" }
+      : { status: "CONFLICT" };
+  }
+
   try {
-    return await prisma.$transaction(async (tx) => {
-      // change_id adalah primary key: insert gagal jika sudah pernah ada
+    await prisma.$transaction(async (tx) => {
+      // 2. Upsert Child first — ProfileChangeOperation has FK to children
+      await tx.child.upsert({
+        where: { childId: input.childId },
+        create: { /* ...profil, assignedRegionId dari akun, createdByUserId dari token */ },
+        update: { /* ...profil, updatedByUserId dari token */ },
+      });
+      // 3. Insert ProfileChangeOperation — changeId PK throws P2002 on duplicate
       await tx.profileChangeOperation.create({
         data: {
           changeId: input.changeId,
           childId: input.childId,
-          submittedByUserId: input.userId,
+          submittedByUserId: input.submittedByUserId,
           payloadHash: input.payloadHash,
         },
       });
-      await tx.child.upsert({
-        where: { id: input.childId },
-        create: { /* ...profil, assignedRegionCode dari akun, createdByUserId dari token */ },
-        update: { /* ...profil, updatedByUserId dari token; assignedRegionCode TIDAK diubah */ },
-      });
-      return "ACCEPTED" as const;
     });
+    return { status: "ACCEPTED" };
   } catch (err) {
     if (isUniqueViolation(err)) {
-      const existing = await prisma.profileChangeOperation.findUnique({
+      // Race condition: re-read to determine outcome
+      const raceExisting = await prisma.profileChangeOperation.findUnique({
         where: { changeId: input.changeId },
+        select: { payloadHash: true },
       });
-      return existing?.payloadHash === input.payloadHash ? "ALREADY_RECEIVED" : "CONFLICT";
+      if (!raceExisting) throw err;
+      return raceExisting.payloadHash === input.payloadHash
+        ? { status: "ALREADY_RECEIVED" }
+        : { status: "CONFLICT" };
     }
     throw err;
   }
@@ -819,13 +836,27 @@ Resolusi wilayah untuk skrining GPS berjalan **asinkron**. Backend hanya menerim
 
 ### Koneksi Redis (`src/lib/redis.ts`)
 
-```typescript
-import IORedis from "ioredis";
+Dua koneksi terpisah dipakai untuk menghindari request API hang ketika Redis tidak tersedia:
 
-// BullMQ Worker requires maxRetriesPerRequest = null
-export const redisConnection = new IORedis(process.env.REDIS_URL!, {
-  maxRetriesPerRequest: null,
-});
+- `redisQueue` — dipakai Queue (producer dari API route). `maxRetriesPerRequest: 0` agar enqueue langsung gagal dan catch block bisa menanganinya.
+- `redisWorker` — dipakai Worker. `maxRetriesPerRequest: null` sesuai requirement BullMQ agar worker tidak mati saat Redis sementara tidak tersedia.
+
+```typescript
+import Redis from "ioredis";
+
+function createRedisClient(opts: { forWorker: boolean }): Redis {
+  const url = process.env.REDIS_URL || "redis://localhost:6379";
+  return new Redis(url, {
+    maxRetriesPerRequest: opts.forWorker ? null : 0,
+    enableReadyCheck: false,
+  });
+}
+
+/** For BullMQ Queue — fail fast when Redis is down. */
+export const redisQueue = createRedisClient({ forWorker: false });
+
+/** For BullMQ Worker — retry indefinitely (BullMQ requirement). */
+export const redisWorker = createRedisClient({ forWorker: true });
 ```
 
 ### Queue (producer)
@@ -833,18 +864,23 @@ export const redisConnection = new IORedis(process.env.REDIS_URL!, {
 ```typescript
 // src/server/queues/region-resolution.queue.ts
 import { Queue } from "bullmq";
-import { redisConnection } from "@/lib/redis";
-
-export const REGION_RESOLUTION_QUEUE = "region-resolution";
+import { redisQueue } from "@/src/lib/redis";
 
 export type RegionResolutionJob = {
-  syncLogId: string; // links job to the sync_logs row
+  syncLogId: string;
   screeningId: string;
+  latitude: number;
+  longitude: number;
 };
 
+export const REGION_RESOLUTION_JOB_OPTIONS = {
+  attempts: 3,
+  backoff: { type: "exponential" as const, delay: 1000 },
+} as const;
+
 export const regionResolutionQueue = new Queue<RegionResolutionJob>(
-  REGION_RESOLUTION_QUEUE,
-  { connection: redisConnection },
+  "region-resolution",
+  { connection: redisQueue }
 );
 ```
 
@@ -853,21 +889,19 @@ export const regionResolutionQueue = new Queue<RegionResolutionJob>(
 ```typescript
 // src/server/workers/region-resolution.worker.ts
 import { Worker } from "bullmq";
-import { redisConnection } from "@/lib/redis";
-import { REGION_RESOLUTION_QUEUE, type RegionResolutionJob } from "@/server/queues/region-resolution.queue";
-import { SyncService } from "@/server/services";
+import { redisWorker } from "@/src/lib/redis";
 
 export const regionResolutionWorker = new Worker<RegionResolutionJob>(
-  REGION_RESOLUTION_QUEUE,
+  "region-resolution",
   async (job) => {
-    // No business logic here: delegate to service
-    await SyncService.resolveScreeningRegion(job.data.syncLogId, job.data.screeningId);
+    const { screeningId, syncLogId, latitude, longitude } = job.data;
+    await processRegionResolution(screeningId, syncLogId, latitude, longitude);
   },
-  { connection: redisConnection },
+  { connection: redisWorker, concurrency: 5 }
 );
 
-regionResolutionWorker.on("failed", (job, err) => {
-  console.error("[region-resolution]", job?.id, err.message);
+regionResolutionWorker.on("error", (err) => {
+  console.error("[worker:region-resolution] Worker error:", err);
 });
 ```
 
@@ -879,14 +913,17 @@ import "./region-resolution.worker";
 ### Urutan di service (ringkas)
 
 ```
-1. Simpan skrining (transaksi) → region_resolution_status = PENDING
+1. Simpan screening + SyncLog dalam satu transaksi
+   - region_resolution_status = PENDING (GPS) / RESOLVED (MANUAL)
+   - SyncLog.processing_status = PENDING (GPS) / NOT_REQUIRED (MANUAL)
 2. Commit transaksi
-3. Enqueue job (membawa syncLogId)
-4. Tulis baris sync_logs SETELAH hasil enqueue diketahui
-   - enqueue gagal → FAILED + QUEUE_ENQUEUE_FAILED (respons tetap ACCEPTED)
+3. Enqueue job ke BullMQ (membawa syncLogId dan koordinat GPS)
+   - Berhasil → response ACCEPTED, processing_status = PENDING
+   - Gagal enqueue → update SyncLog dan Screening ke FAILED,
+     response tetap ACCEPTED + processing_status = FAILED + error_code = QUEUE_ENQUEUE_FAILED
 ```
 
-> Worker berjalan sebagai proses Node terpisah (`npm run worker`), bukan di dalam Next.js. Pastikan alias `@/` ter-resolve di runner yang dipakai (mis. `tsx` dengan `tsconfig-paths`).
+> Worker berjalan sebagai proses Node terpisah (`npm run worker`), bukan di dalam Next.js.
 
 ---
 

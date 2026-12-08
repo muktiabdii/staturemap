@@ -21,7 +21,7 @@ Hanya tiga sumber ini yang dipakai:
 3. `docs/` — aturan dan ringkasan teknis:
    - `docs/domain-rules.md` — aturan domain (idempotensi, status sync, lokasi, worker, privasi, endpoint sync). **Wajib dibaca sebelum mengerjakan sync, profil, skrining, wilayah, worker, atau akses data.**
    - `docs/architecture.md` — layer dan struktur folder
-   - `docs/api-contract.md` — ringkasan endpoint dan payload
+   - `docs/api-contratct.md` — ringkasan endpoint dan payload
 
 Jika dokumen-dokumen tersebut ambigu, saling bertentangan, atau menandai sesuatu sebagai "terbuka": **tanyakan ke user, jangan menebak atau mengarang.**
 
