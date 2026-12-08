@@ -100,8 +100,7 @@ export class ChildRepository extends BaseRepository<Child> {
   }
 
   /**
-   * Lists children for Admin with optional filters. No pagination by design
-   * (deferred per checkpoint scope).
+   * Lists children for Admin with optional filters and pagination.
    *
    * Filters:
    * - assignedRegionIds: pre-computed descendant UUIDs from region filter
@@ -112,7 +111,10 @@ export class ChildRepository extends BaseRepository<Child> {
     assignedRegionIds?: string[];
     recordStatus?: string;
     search?: string;
-  }): Promise<AdminChildItem[]> {
+    page: number;
+    limit: number;
+    sort: Record<string, "asc" | "desc">;
+  }): Promise<{ data: AdminChildItem[]; total: number }> {
     const where: Record<string, unknown> = {};
 
     if (filters.assignedRegionIds && filters.assignedRegionIds.length > 0) {
@@ -125,11 +127,18 @@ export class ChildRepository extends BaseRepository<Child> {
       where.name = { contains: filters.search, mode: "insensitive" };
     }
 
-    return this.model.findMany({
-      where,
-      select: ADMIN_CHILD_SELECT,
-      orderBy: { updatedAt: "desc" },
-    }) as Promise<AdminChildItem[]>;
+    const [data, total] = await Promise.all([
+      this.model.findMany({
+        where,
+        select: ADMIN_CHILD_SELECT,
+        orderBy: filters.sort,
+        skip: (filters.page - 1) * filters.limit,
+        take: filters.limit,
+      }) as Promise<AdminChildItem[]>,
+      this.model.count({ where }),
+    ]);
+
+    return { data, total };
   }
 
   /** Finds a single child by ID for Admin view. Returns null if not found. */

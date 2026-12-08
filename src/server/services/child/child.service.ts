@@ -18,8 +18,7 @@ export class ChildError extends Error {
 
 export class ChildService {
   /**
-   * Returns all children for Admin with optional filters. No pagination —
-   * deferred per checkpoint scope.
+   * Returns a paginated list of children for Admin with optional filters.
    *
    * region_code is resolved to descendant UUIDs before passing to repository.
    */
@@ -27,12 +26,15 @@ export class ChildService {
     regionCode?: string;
     recordStatus?: string;
     search?: string;
-  }): Promise<AdminChildItem[]> {
+    page: number;
+    limit: number;
+    sort: Record<string, "asc" | "desc">;
+  }): Promise<{ data: AdminChildItem[]; total: number }> {
     let assignedRegionIds: string[] | undefined;
     if (filters.regionCode) {
       const ids = await regionRepo.getDescendantIds(filters.regionCode);
       // Unknown region_code → empty result (not an error for list)
-      if (ids.length === 0) return [];
+      if (ids.length === 0) return { data: [], total: 0 };
       assignedRegionIds = ids;
     }
 
@@ -40,6 +42,9 @@ export class ChildService {
       assignedRegionIds,
       recordStatus: filters.recordStatus,
       search: filters.search,
+      page: filters.page,
+      limit: filters.limit,
+      sort: filters.sort,
     });
   }
 
