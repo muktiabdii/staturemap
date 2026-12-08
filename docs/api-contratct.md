@@ -238,19 +238,19 @@ Contoh hasil penolakan:
 
 #### Kode error entitas
 
-| `error_code` | Status | Keterangan | Asal |
-| --- | --- | --- | --- |
-| `CHILD_INACTIVE` | `REJECTED` | Profil `INACTIVE` saat skrining diterima | [Tetap] |
-| `QUEUE_ENQUEUE_FAILED` | `ACCEPTED` (+ `processing_status=FAILED`) | Gagal memasukkan job resolusi wilayah ke antrean | [Tetap] |
-| `WORKER_PROCESSING_FAILED` | (pada log/status pemrosesan) | Worker gagal memproses job | [Tetap] |
-| `VALIDATION_FAILED` | `REJECTED` | Bentuk/nilai field tidak valid | [Tetap] |
-| `CHILD_NOT_FOUND` | `REJECTED` | Profil induk skrining tidak ada | [Tetap] |
-| `PARENT_REJECTED` | `REJECTED` | Profil induk dalam permintaan yang sama ditolak | [Tetap] |
-| `FORBIDDEN_REGION` | `REJECTED` | Nakes menulis profil di luar wilayah kerjanya | [Tetap] |
-| `INVALID_REGION` | `REJECTED` | Kode wilayah manual tidak ada / bukan `VILLAGE` / bukan wilayah kerja Nakes | [Tetap] |
-| `PAYLOAD_MISMATCH` | `CONFLICT` | ID sama dengan payload berbeda | [Tetap] |
+| `error_code` | Status | Keterangan |
+| --- | --- | --- |
+| `CHILD_INACTIVE` | `REJECTED` | Profil `INACTIVE` saat skrining diterima |
+| `CHILD_NOT_FOUND` | `REJECTED` | Profil induk skrining tidak ada, atau profil induk ditolak dalam batch yang sama |
+| `WORK_REGION_NOT_FOUND` | `REJECTED` | Wilayah kerja Nakes tidak ditemukan di DB |
+| `MANUAL_REGION_MISMATCH` | `REJECTED` | Kode wilayah manual tidak ada, bukan level `VILLAGE`, atau bukan wilayah kerja Nakes |
+| `VALIDATION_ERROR` | `REJECTED` | Bentuk/nilai field tidak valid (gagal validasi Zod) |
+| `SERVER_ERROR` | `REJECTED` | Gagal menyimpan data karena kesalahan server |
+| `QUEUE_ENQUEUE_FAILED` | `ACCEPTED` + `processing_status=FAILED` | Gagal memasukkan job resolusi wilayah ke antrean Redis |
+| `WORKER_PROCESSING_FAILED` | (pada sync log) | Worker gagal memproses job resolusi wilayah |
+| `REGION_UNRESOLVED` | (pada sync log, `processing_status=COMPLETED`) | Titik GPS tidak jatuh di dalam batas wilayah manapun |
 
-> Daftar kode disimpan sebagai konstanta di `src/constants/` (tidak ada hardcoded string).
+> Daftar kode disimpan sebagai konstanta di `src/constants/common.tsx` (`SYNC_ERROR_CODES`).
 
 #### Status HTTP khusus push
 
@@ -287,15 +287,12 @@ Respons `200`:
       "date_of_birth": "2024-03-15",
       "gender": "MALE",
       "address": "Jl. Melati No. 3",
-      "assigned_region_code": "3573010001",
       "record_status": "ACTIVE",
       "updated_at": "2026-11-12T03:10:00Z"
     }
   ],
   "next_cursor": "eyJ1cGRhdGVkX2F0IjoiMjAyNi0xMS0xMlQwMzoxMDowMFoifQ",
-  "has_more": false,
-  "message": "OK",
-  "statusCode": 200
+  "has_more": false
 }
 ```
 
@@ -359,7 +356,7 @@ Respons `200` jika `version` sama dengan versi server:
 
 Tanpa autentikasi. **Hanya data agregat**; tidak pernah ada identitas anak, koordinat, atau catatan individual (WEB-04b, NFR-SEC-03).
 
-### `GET /api/v1/public/map` — [Tetap]
+### `GET /api/v1/public/map/aggregation` — [Tetap]
 
 Agregasi skrining per wilayah.
 
@@ -367,11 +364,7 @@ Query:
 
 | Param | Keterangan |
 | --- | --- |
-| `regionLevel` | Level wilayah yang diagregasi. Default `REGENCY` |
-| `parentCode` | Opsional. Batasi ke anak-anak wilayah induk tertentu |
-| `screenedAt[gte]`, `screenedAt[lte]` | Opsional. Rentang tanggal skrining |
-
-> Hanya parameter di atas yang diizinkan (whitelist). Filter pada field lain ditolak/diabaikan.
+| `level` | Wajib. Level wilayah yang diagregasi: `PROVINCE`, `REGENCY`, atau `DISTRICT`. `VILLAGE` tidak diizinkan |
 
 Respons `200`:
 
@@ -379,11 +372,13 @@ Respons `200`:
 {
   "data": [
     {
-      "region_code": "3573",
-      "region_name": "Kota Malang",
+      "region_code": "35.07",
+      "region_name": "Malang",
       "region_level": "REGENCY",
-      "total_screenings": 412,
-      "distribution": {
+      "parent_code": "35",
+      "parent_name": "Jawa Timur",
+      "total": 412,
+      "classification": {
         "SEVERELY_STUNTED": 31,
         "STUNTED": 54,
         "NORMAL": 281,
@@ -396,22 +391,10 @@ Respons `200`:
 }
 ```
 
-- Catatan yang wilayahnya belum/tidak bisa ditentukan tidak ikut dihitung.
-- Wilayah tanpa data boleh dikembalikan dengan `total_screenings: 0` atau dihilangkan; tampilan menangani keduanya.
-
-### `GET /api/v1/public/regions` — [Tetap]
-
-Daftar wilayah untuk filter peta publik (nama, level, induk). Tanpa geometri.
-
-Query: `level`, `parentCode` (opsional). Respons: daftar `{ region_code, region_name, region_level, parent_code }`.
-
-### `GET /api/v1/public/map/boundaries` — [Tetap]
-
-Batas wilayah sebagai GeoJSON `FeatureCollection` untuk menggambar peta (properti: `region_code`, `region_name`, `region_level`).
-
-Query: `regionLevel`, `parentCode`.
-
-> <!-- TODO: putuskan apakah batas wilayah dilayani API ini atau sebagai berkas statis di frontend. Pertimbangkan ukuran respons pada level VILLAGE -->
+- Catatan yang wilayahnya belum/tidak bisa ditentukan tidak ikut dihitung (`region_resolution_status != RESOLVED`).
+- Wilayah dengan total di bawah `MIN_AGGREGATION_THRESHOLD` (5) dihilangkan seluruhnya.
+- `classification` bernilai `null` jika ada satu atau lebih kategori yang jumlahnya di bawah threshold (suppression untuk privasi). `total` tetap ditampilkan.
+- Hanya wilayah yang punya data yang dikembalikan.
 
 ---
 
@@ -423,40 +406,36 @@ Semua memerlukan token Admin. Nakes → `403`.
 
 | Endpoint | Fungsi |
 | --- | --- |
-| `GET /api/v1/admin/screenings` | Daftar/peta skrining individual (paginated) |
-| `GET /api/v1/admin/dashboard/summary` | Ringkasan statistik sederhana |
+| `GET /api/v1/admin/map/screenings` | Daftar/peta skrining individual (paginated) |
+| `GET /api/v1/admin/stats/summary` | Ringkasan statistik dashboard |
 
-`GET /admin/screenings` — query: `page`, `limit`, `sort`, `search`, plus filter Query Contract, mis. `resolvedRegionCode[in]=…`, `screenedAt[gte]=…`, `screenedAt[lte]=…`, `classification[eq]=STUNTED`.
+`GET /admin/stats/summary` — query opsional: `region_code`, `from` (`YYYY-MM-DD`), `to` (`YYYY-MM-DD`).
 
-Respons `200` (paginated):
+Respons `200`:
 
 ```json
 {
-  "data": [
-    {
-      "screening_id": "c4e8…",
-      "child": { "child_id": "9a1f…", "name": "Budi", "gender": "MALE", "date_of_birth": "2024-03-15" },
-      "age_months": 20,
-      "height_cm": 78.5,
-      "classification": "NORMAL",
-      "screened_at": "2026-11-12T03:15:00Z",
-      "location_source": "GPS",
-      "location": { "latitude": -7.9797, "longitude": 112.6304 },
-      "resolved_region_code": "3573010001",
-      "region_resolution_status": "RESOLVED",
-      "created_by": { "user_id": "0f6c…", "name": "Siti Rahma" }
-    }
-  ],
-  "page": 1, "total": 1, "perPage": 10, "lastPage": 1,
-  "nextPage": null, "previousPage": null,
-  "statusCode": 200, "message": "OK"
+  "data": {
+    "total_screenings": 117,
+    "resolved_screenings": 116,
+    "classification": {
+      "SEVERELY_STUNTED": 10,
+      "STUNTED": 20,
+      "NORMAL": 80,
+      "TALL": 6
+    },
+    "total_children": 50,
+    "active_children": 48,
+    "inactive_children": 2
+  },
+  "message": "OK",
+  "statusCode": 200
 }
 ```
 
-- `location` bernilai `null` untuk sumber `MANUAL`.
-- Admin dapat melihat data individual termasuk identitas anak sesuai kewenangan. Pembatasan tetap diterapkan di service.
-
-`GET /admin/dashboard/summary` — query: filter wilayah dan rentang tanggal yang sama. Respons: total skrining, distribusi klasifikasi, dan jumlah per wilayah (bentuk rinci mengikuti kebutuhan dashboard).
+- `total_screenings`: semua screening tanpa filter `region_resolution_status`.
+- `resolved_screenings` dan `classification`: hanya screening dengan `region_resolution_status = RESOLVED`.
+- `region_code` di-resolve ke semua descendant UUID sebelum filter diterapkan.
 
 ### Akun Nakes (WEB-06) — [Usulan]
 
@@ -488,14 +467,37 @@ Respons `200` (paginated):
 
 | Endpoint | Fungsi |
 | --- | --- |
-| `GET /api/v1/admin/children` | Daftar profil (paginated, filter wilayah/status) |
-| `GET /api/v1/admin/children/:id` | Detail profil + ringkasan riwayat |
+| `GET /api/v1/admin/children` | Daftar profil (paginated, filter wilayah/status/search) |
+| `GET /api/v1/admin/children/:id` | Detail profil |
 | `PATCH /api/v1/admin/children/:id` | Perbarui informasi profil |
-| `PATCH /api/v1/admin/children/:id/status` | Aktifkan / nonaktifkan profil |
+| `PATCH /api/v1/admin/children/:id/deactivate` | Nonaktifkan profil |
 
-- `PATCH` mengubah `name`, `date_of_birth`, `gender`, `address`. Tidak mengubah `assigned_region_code` awal.
-- `PATCH …/status` request: `{ "record_status": "INACTIVE" }`. Profil nonaktif tidak bisa dipakai untuk skrining baru; riwayat dipertahankan.
-- Perubahan Admin memperbarui `updated_at` sehingga muncul pada `sync/pull` perangkat Nakes (last-write-wins).
+`GET /admin/children` — query: `page` (default 1), `limit` (default 10, max 100), `sort` (prefix `-` untuk DESC, default `-updated_at`), `search`, `region_code`, `record_status` (`ACTIVE`/`INACTIVE`).
+
+Respons `200` (paginated format standar). Item data:
+
+```json
+{
+  "childId": "9a1f…",
+  "name": "Budi",
+  "dateOfBirth": "2024-03-15T00:00:00.000Z",
+  "gender": "MALE",
+  "address": "Jl. Melati No. 3",
+  "recordStatus": "ACTIVE",
+  "assignedRegion": {
+    "id": "uuid…",
+    "regionCode": "35.07.13.2001",
+    "regionName": "Buring",
+    "regionLevel": "VILLAGE"
+  },
+  "createdAt": "2026-11-12T03:10:00Z",
+  "updatedAt": "2026-11-12T03:10:00Z"
+}
+```
+
+- `PATCH` mengubah `name`, `date_of_birth`, `gender`, `address`. Tidak mengubah `assignedRegionId` awal.
+- `PATCH …/deactivate` tidak memerlukan body. Profil nonaktif tidak bisa dipakai untuk skrining baru; riwayat dipertahankan. Idempotent.
+- Perubahan Admin memperbarui `updated_at` sehingga muncul pada `sync/pull` perangkat Nakes.
 
 ### Log Sinkronisasi (WEB-07) — [Usulan]
 

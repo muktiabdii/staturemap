@@ -17,7 +17,9 @@ Jika ada yang ambigu atau bertentangan dengan PRD.md, tanyakan ke user — janga
 | Tidak valid / di luar kewenangan | Tidak diterapkan | `REJECTED` |
 
 - Skrining: `screening_id` baru + valid → `ACCEPTED`; sudah ada + payload sama → `ALREADY_RECEIVED`; sudah ada + payload beda → `CONFLICT`; tidak valid, profil tidak ada, atau profil `INACTIVE` → `REJECTED`.
-- Insert baris `profile_change_operations` dan penerapan perubahan `children` dilakukan dalam **satu transaksi**. `change_id` adalah primary key, sehingga permintaan bersamaan tetap aman.
+- Early idempotency check dilakukan **sebelum** transaksi dibuka. Jika `change_id` sudah ada, return langsung tanpa transaksi.
+- Dalam transaksi: upsert `children` dulu, lalu insert `profile_change_operations`. Urutan ini wajib karena `profile_change_operations.child_id` adalah FK ke `children`.
+- Race condition ditangani di catch block: jika dua request bersamaan lolos early check dan bertabrakan di PK `change_id`, yang kalah re-read record existing dan return `ALREADY_RECEIVED`/`CONFLICT`.
 - Payload yang ditolak validasi tidak dicatat di `profile_change_operations`.
 - Pengiriman ulang tidak boleh menghasilkan baris duplikat.
 
@@ -62,9 +64,10 @@ Jika ada yang ambigu atau bertentangan dengan PRD.md, tanyakan ke user — janga
 - Gagal enqueue → `processing_status` dan `region_resolution_status` = `FAILED`, `error_code = QUEUE_ENQUEUE_FAILED`. Respons penerimaan tetap `ACCEPTED`.
 - Gagal diproses worker → keduanya `FAILED`, `error_code = WORKER_PROCESSING_FAILED`.
 - `PENDING` hanya dipakai jika job berhasil masuk antrean; berubah `PROCESSING` saat worker mulai.
-- Baris `sync_logs` ditulis SETELAH percobaan enqueue agar mencerminkan hasil akhir.
-- Satu baris `sync_logs` = satu upaya pengiriman satu entitas (pengiriman ulang = baris baru). Log tidak menyimpan salinan payload atau data pribadi anak.
+- Baris `sync_logs` untuk screening GPS ditulis **atomik bersama baris screening** dalam satu transaksi DB, sebelum enqueue. Jika enqueue gagal, status pada baris yang sudah ada diupdate ke `FAILED`.
 - Tidak ada panggilan jaringan (termasuk enqueue ke Redis) di dalam transaksi database.
+- Satu baris `sync_logs` = satu upaya pengiriman satu entitas (pengiriman ulang = baris baru). Log tidak menyimpan salinan payload atau data pribadi anak.
+- `sync_logs.child_id` selalu `NULL` untuk `entity_type = SCREENING` (constraint `sync_logs_entity_reference_check`). `child_id` hanya diisi untuk `entity_type = CHILD`, dan hanya jika child row ada di DB (tidak diisi untuk status `REJECTED`).
 
 ## 7. Privasi & Otorisasi
 
