@@ -1,0 +1,160 @@
+# =============================================================================
+# StatureMap — Production Compose
+#
+# Required environment (from /srv/apps/staturemap/production/.env):
+#   IMAGE_REPO     e.g. ghcr.io/<github-username>/staturemap  (no trailing -)
+#   IMAGE_TAG      commit SHA — immutable; "latest" is rejected by convention
+#   POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB
+#   DATABASE_URL   host must be "db", port 5432
+#   REDIS_URL      must be "redis://redis:6379"
+#   JWT_SECRET, JWT_EXPIRES_IN
+#
+# Usage:
+#   docker compose -f docker-compose.prod.yml up -d
+#   docker compose -f docker-compose.prod.yml --profile migrate run --rm migrator
+# =============================================================================
+
+name: staturemap-prod
+
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: staturemap-db-prod
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set in .env}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.50"
+    logging: &default-logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - internal
+
+  redis:
+    image: redis:7-alpine
+    container_name: staturemap-redis-prod
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 96mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redisdata_prod:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.10"
+    logging: *default-logging
+    networks:
+      - internal
+
+  app:
+    image: ${IMAGE_REPO:?set IMAGE_REPO in .env}-app:${IMAGE_TAG:?set IMAGE_TAG in .env}
+    container_name: staturemap-app-prod
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      DATABASE_URL: ${DATABASE_URL:?set in .env}
+      REDIS_URL: ${REDIS_URL:?set in .env}
+      JWT_SECRET: ${JWT_SECRET:?set in .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+    ports:
+      - "127.0.0.1:3100:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # Liveness probe — the route performs no DB/Redis work by design.
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/api/v1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.50"
+    logging: *default-logging
+    networks:
+      - internal
+
+  worker:
+    image: ${IMAGE_REPO:?set IMAGE_REPO in .env}-worker:${IMAGE_TAG:?set IMAGE_TAG in .env}
+    container_name: staturemap-worker-prod
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?set in .env}
+      REDIS_URL: ${REDIS_URL:?set in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # No HTTP healthcheck: the worker exposes no port. Process liveness is
+    # covered by restart policy and log monitoring.
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.25"
+    logging: *default-logging
+    networks:
+      - internal
+
+  # One-shot migration runner. Not started by "up" — invoked explicitly:
+  #   docker compose -f docker-compose.prod.yml --profile migrate run --rm migrator
+  migrator:
+    image: ${IMAGE_REPO:?set IMAGE_REPO in .env}-migrator:${IMAGE_TAG:?set IMAGE_TAG in .env}
+    container_name: staturemap-migrator
+    profiles: ["migrate"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?set in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+
+volumes:
+  pgdata_prod:
+  redisdata_prod:
+
+networks:
+  internal:
+    driver: bridge

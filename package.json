@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "worker": "tsx src/server/workers/index.ts",
+    "worker:build": "tsup --config tsup.worker.config.ts",
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio",
     "test": "vitest run",
@@ -46,6 +47,7 @@
     "eslint-config-next": "16.4.6",
     "prisma": "^6.19.3",
     "tailwindcss": "4.3.3",
+    "tsup": "^9.0.0",
     "tsx": "^4.23.15",
     "typescript": "^5",
     "vitest": "^2.1.9"

@@ -1,0 +1,161 @@
+# =============================================================================
+# StatureMap — Build & Publish to GHCR
+#
+# Triggers:
+#   push to main  → build 3 targets + publish (tag: full commit SHA + latest)
+#   PR to main    → build validation only, nothing published
+#
+# Images (owner resolved dynamically, lowercased for GHCR):
+#   ghcr.io/<owner>/staturemap-app:<sha>
+#   ghcr.io/<owner>/staturemap-worker:<sha>
+#   ghcr.io/<owner>/staturemap-migrator:<sha>
+#
+# "latest" is a convenience reference only — deployment always pins the SHA
+# (deploy.sh rejects non-SHA tags by design).
+#
+# Required repository Variables (Settings → Secrets and variables → Actions):
+#   NEXT_PUBLIC_APP_URL  — public URL, build-arg of the app image (not a secret)
+# =============================================================================
+
+name: build-and-push
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # --- PR-only: validate all three targets build, publish nothing -----------
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Require NEXT_PUBLIC_APP_URL variable
+        run: |
+          if [ -z "${{ vars.NEXT_PUBLIC_APP_URL }}" ]; then
+            echo "::error::NEXT_PUBLIC_APP_URL repository variable is not set. Configure it under Settings → Secrets and variables → Actions → Variables, then re-run."
+            exit 1
+          fi
+
+      - name: Resolve image repository (lowercased for GHCR)
+        id: repo
+        run: |
+          echo "image_repo=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/staturemap" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build app (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: app
+          push: false
+          build-args: |
+            NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL }}
+          cache-from: type=gha,scope=staturemap-app
+
+      - name: Build worker (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: worker
+          push: false
+          cache-from: type=gha,scope=staturemap-worker
+
+      - name: Build migrator (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: migrator
+          push: false
+          cache-from: type=gha,scope=staturemap-migrator
+
+  # --- Push to main: build + publish the three images ------------------------
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Require NEXT_PUBLIC_APP_URL variable
+        run: |
+          if [ -z "${{ vars.NEXT_PUBLIC_APP_URL }}" ]; then
+            echo "::error::NEXT_PUBLIC_APP_URL repository variable is not set. Configure it under Settings → Secrets and variables → Actions → Variables, then re-run."
+            exit 1
+          fi
+
+      # GHCR requires lowercase repository names; repository_owner may contain
+      # uppercase. The IMAGE_REPO format matches docker-compose.prod.yml
+      # (${IMAGE_REPO}-app|-worker|-migrator), so .env on the VPS must use the
+      # same lowercased value.
+      - name: Resolve image repository (lowercased for GHCR)
+        id: repo
+        run: |
+          echo "image_repo=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/staturemap" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # App is built first: it populates the shared builder-stage cache that
+      # the worker and migrator builds then reuse (all three targets descend
+      # from the same base → deps → builder chain).
+      - name: Build & push app
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: app
+          push: true
+          build-args: |
+            NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL }}
+          tags: |
+            ${{ steps.repo.outputs.image_repo }}-app:${{ github.sha }}
+            ${{ steps.repo.outputs.image_repo }}-app:latest
+          cache-from: type=gha,scope=staturemap-app
+          cache-to: type=gha,scope=staturemap-app,mode=max
+
+      - name: Build & push worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: worker
+          push: true
+          tags: |
+            ${{ steps.repo.outputs.image_repo }}-worker:${{ github.sha }}
+            ${{ steps.repo.outputs.image_repo }}-worker:latest
+          cache-from: |
+            type=gha,scope=staturemap-app
+            type=gha,scope=staturemap-worker
+          cache-to: type=gha,scope=staturemap-worker,mode=max
+
+      - name: Build & push migrator
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: migrator
+          push: true
+          tags: |
+            ${{ steps.repo.outputs.image_repo }}-migrator:${{ github.sha }}
+            ${{ steps.repo.outputs.image_repo }}-migrator:latest
+          cache-from: |
+            type=gha,scope=staturemap-app
+            type=gha,scope=staturemap-migrator
+          cache-to: type=gha,scope=staturemap-migrator,mode=max
