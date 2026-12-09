@@ -1,0 +1,31 @@
+# Source control
+.git
+.gitignore
+
+# Dependencies (re-installed inside Docker)
+node_modules
+
+# Local build artifacts
+.next
+dist
+
+# Environment files — never bake secrets into the image
+.env
+.env.*
+!.env.example
+
+# Dev and test tooling
+coverage
+backups
+scripts
+data
+
+# Editor and OS
+.DS_Store
+*.pem
+*.tsbuildinfo
+next-env.d.ts
+
+# Docker files themselves
+Dockerfile
+.dockerignore

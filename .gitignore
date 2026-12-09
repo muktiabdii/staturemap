@@ -20,6 +20,9 @@
 # production
 /build
 
+# worker bundle output
+/dist
+
 # misc
 .DS_Store
 *.pem

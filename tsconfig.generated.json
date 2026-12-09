@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "module": "commonjs",
+    "target": "es2020",
+    "moduleResolution": "node",
+    "outDir": "src-generated-js",
+    "rootDir": "src/generated/prisma",
+    "skipLibCheck": true,
+    "noEmit": false,
+    "declaration": false,
+    "sourceMap": false,
+    "strict": false
+  },
+  "include": ["src/generated/prisma/**/*.ts"]
+}
