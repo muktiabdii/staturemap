@@ -27,6 +27,11 @@
 
 set -euo pipefail
 
+# --- Minimal safe PATH --------------------------------------------------------
+# Prevents PATH-hijacking attacks when invoked via the wrapper as root.
+# This also ensures docker and system tools are found at known locations.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 # --- Configuration ------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.prod.yml"
@@ -50,11 +55,19 @@ fail() { printf '[deploy] FATAL: %s\n' "$*" >&2; exit 1; }
 [[ -f "${COMPOSE_FILE}" ]] || fail "docker-compose.prod.yml not found at ${COMPOSE_FILE}"
 command -v docker >/dev/null || fail "docker not available in PATH"
 
+# Preserve caller-supplied IMAGE_TAG (from wrapper) before sourcing .env,
+# which may define its own IMAGE_TAG for direct/rollback invocations.
+_WRAPPER_TAG="${IMAGE_TAG:-}"
+
 # shellcheck source=/dev/null
 set -a; source "${ENV_FILE}"; set +a
 
+# If the wrapper supplied a SHA, it takes absolute precedence over .env.
+# This prevents .env from silently overriding a CI-supplied SHA.
+[[ -n "${_WRAPPER_TAG}" ]] && IMAGE_TAG="${_WRAPPER_TAG}"
+
 : "${IMAGE_REPO:?IMAGE_REPO must be set in .env}"
-: "${IMAGE_TAG:?IMAGE_TAG must be set in .env}"
+: "${IMAGE_TAG:?IMAGE_TAG must be set in .env or passed by the wrapper}"
 : "${POSTGRES_USER:?POSTGRES_USER must be set in .env}"
 : "${POSTGRES_DB:?POSTGRES_DB must be set in .env}"
 
