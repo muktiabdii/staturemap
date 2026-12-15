@@ -4,6 +4,14 @@ import * as authUtils from "@/src/lib/auth-utils";
 import { UserRepository } from "@/src/server/repositories";
 import type { AuthUser } from "@/src/lib/api-middleware";
 
+vi.mock("@/src/lib/logger", () => ({
+  logger: {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  },
+}));
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function makeRequest(token?: string): NextRequest {

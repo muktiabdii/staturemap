@@ -600,6 +600,13 @@ API Route adalah entry point server. Dia **hanya** bertugas: parse input → val
 | `errorResponse(message, statusCode, errors?)`   | Response error                                             |
 | `parseQueryParams(req)`                         | Parse `page`, `limit`, `sort`, `search`, `filter` dari URL |
 
+Semua request ke route handler API yang terdaftar dicatat melalui wrapper terpusat
+di `src/lib/request-logging.ts`.
+Log memuat request ID, method, path tanpa query string, status HTTP, dan durasi;
+body, token, serta data pribadi tidak dicatat. Status 4xx dicatat sebagai warning,
+sedangkan status 5xx atau exception dicatat sebagai error. Aturan ini selaras
+dengan NFR-SEC-03.
+
 ### Contoh API Route biasa (Admin: daftar akun Nakes)
 
 ```typescript
