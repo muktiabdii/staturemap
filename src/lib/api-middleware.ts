@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyToken } from "@/src/lib/auth-utils";
 import { UserRepository } from "@/src/server/repositories";
 import { ACCOUNT_STATUS } from "@/src/constants/common";
+import { withRequestLogging } from "@/src/lib/request-logging";
 
 export interface AuthUser {
   id: string;
@@ -76,7 +77,8 @@ async function resolveUser(
  * 401 if token is missing/invalid/user not found; 403 if account is INACTIVE.
  */
 export function ssoAuth(handler: AuthenticatedHandler) {
-  return async (req: NextRequest, ctx: RouteContext = {}) => {
+  return withRequestLogging(async (req, ctx) => {
+    const routeContext = ctx ?? {};
     const result = await resolveUser(req);
     if ("error" in result) {
       return NextResponse.json(
@@ -84,8 +86,8 @@ export function ssoAuth(handler: AuthenticatedHandler) {
         { status: result.error }
       );
     }
-    return handler(req, ctx, result.user);
-  };
+    return handler(req, routeContext, result.user);
+  });
 }
 
 /**
@@ -109,9 +111,10 @@ export function role(allowedRoles: string[], handler: AuthenticatedHandler) {
  * authUser is null if the token is absent, invalid, or the account is inactive.
  */
 export function silentAuth(handler: OptionalAuthHandler) {
-  return async (req: NextRequest, ctx: RouteContext = {}) => {
+  return withRequestLogging(async (req, ctx) => {
+    const routeContext = ctx ?? {};
     const result = await resolveUser(req);
     const authUser = "user" in result ? result.user : null;
-    return handler(req, ctx, authUser);
-  };
+    return handler(req, routeContext, authUser);
+  });
 }

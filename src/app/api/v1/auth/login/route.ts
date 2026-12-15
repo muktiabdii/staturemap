@@ -2,9 +2,10 @@ import { NextRequest } from "next/server";
 import { loginSchema } from "@/src/server/validators";
 import { AuthService, AuthError } from "@/src/server/services";
 import { apiResponse, errorResponse } from "@/src/lib/api-utils";
+import { withRequestLogging } from "@/src/lib/request-logging";
 
 // POST /api/v1/auth/login
-export async function POST(req: NextRequest) {
+export const POST = withRequestLogging(async (req: NextRequest) => {
   let body: unknown;
   try {
     body = await req.json();
@@ -32,4 +33,4 @@ export async function POST(req: NextRequest) {
     console.error("[POST /api/v1/auth/login]", err);
     return errorResponse("Terjadi kesalahan pada server", 500);
   }
-}
+});
