@@ -171,6 +171,7 @@ model Child {
   createdByUserId  String       @map("created_by_user_id") @db.Uuid
   updatedByUserId  String?      @map("updated_by_user_id") @db.Uuid
   recordStatus     RecordStatus @default(ACTIVE) @map("record_status")
+  serverVersion    Int          @default(1) @map("server_version")
   createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -264,6 +265,8 @@ model ProfileChangeOperation {
   childId           String   @map("child_id") @db.Uuid
   submittedByUserId String   @map("submitted_by_user_id") @db.Uuid
   payloadHash       String   @map("payload_hash") @db.VarChar(255)
+  baseVersion       Int?     @map("base_version")
+  resultVersion     Int?     @map("result_version")
   appliedAt         DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
 
   // Relations

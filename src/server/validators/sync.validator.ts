@@ -5,6 +5,13 @@ import { z } from "zod/v4";
 export const pushChildSchema = z.object({
   child_id: z.uuid({ error: "child_id harus berupa UUID" }),
   change_id: z.uuid({ error: "change_id harus berupa UUID" }),
+  // 0 = create, > 0 = update; omitted/null normalized to undefined for legacy create compatibility
+  base_version: z
+    .number({ error: "base_version harus berupa angka" })
+    .int({ error: "base_version harus bilangan bulat" })
+    .min(0, { error: "base_version minimal 0" })
+    .nullish()
+    .transform((v) => v ?? undefined),
   name: z.string().min(1, { error: "Nama wajib diisi" }).max(255),
   date_of_birth: z.iso.date({ error: "Format tanggal tidak valid (YYYY-MM-DD)" }),
   gender: z.enum(["MALE", "FEMALE"], { error: "Gender harus MALE atau FEMALE" }),
@@ -90,4 +97,17 @@ export const pushSyncSchema = z.object({
 });
 
 export type PushSyncInput = z.infer<typeof pushSyncSchema>;
+
+// ─── Pull cursor ──────────────────────────────────────────────────────────────
+
+// Accepts ISO 8601 datetime with offset and up to microsecond precision (TIMESTAMPTZ(6))
+export const pullCursorSchema = z.object({
+  updatedAt: z.iso
+    .datetime({ offset: true, error: "Format timestamp cursor tidak valid" })
+    .refine((val) => !/\.\d{7,}/.test(val), {
+      error: "Presisi timestamp cursor maksimal mikrodetik",
+    }),
+  childId: z.uuid({ error: "childId cursor harus berupa UUID" }),
+});
+
 
