@@ -1,6 +1,7 @@
 import { BaseRepository } from "@/src/server/repositories/base.repository";
 import { prisma } from "@/src/lib/prisma";
-import { isUniqueViolation } from "@/src/lib/utils";
+import { isUniqueViolation, parseUniqueViolation } from "@/src/lib/utils";
+import type { UniqueViolationMeta } from "@/src/lib/utils";
 import type { Screening } from "@/src/generated/prisma/client";
 
 // Result row of the RESOLVED screening count grouped by village + classification
@@ -33,6 +34,7 @@ export type ScreeningIdempotencyRecord = {
   receiptStatus: string;
   processingStatus: string;
   syncLogId: string;
+  assignedRegionId: string | null;
 };
 
 // Data needed to retry a failed GPS enqueue
@@ -62,12 +64,14 @@ export type ScreeningSyncLogData = {
   submittedByUserId: string;
   payloadHash: string;
   processingStatus: "NOT_REQUIRED" | "PENDING";
+  authorizedRegionId: string;
 };
 
 export type InsertScreeningResult =
   | { status: "INSERTED" }
   | { status: "ALREADY_RECEIVED"; processingStatus: string }
-  | { status: "CONFLICT" };
+  | { status: "CONFLICT" }
+  | { status: "FORBIDDEN_REGION" };
 
 export class ScreeningRepository extends BaseRepository<Screening> {
   protected modelName = "screening";
@@ -204,7 +208,21 @@ export class ScreeningRepository extends BaseRepository<Screening> {
         requestEntityId: screeningId,
         receiptStatus: { in: ["ACCEPTED", "ALREADY_RECEIVED"] },
       },
-      select: { payloadHash: true, receiptStatus: true, processingStatus: true, syncLogId: true },
+      select: {
+        payloadHash: true,
+        receiptStatus: true,
+        processingStatus: true,
+        syncLogId: true,
+        screening: {
+          select: {
+            child: {
+              select: {
+                assignedRegionId: true,
+              },
+            },
+          },
+        },
+      },
       orderBy: { receivedAt: "asc" },
     });
 
@@ -214,26 +232,41 @@ export class ScreeningRepository extends BaseRepository<Screening> {
       receiptStatus: log.receiptStatus,
       processingStatus: log.processingStatus,
       syncLogId: log.syncLogId,
+      assignedRegionId: log.screening?.child.assignedRegionId ?? null,
     };
   }
 
   /**
-   * Checks whether an existing screening is GPS-sourced and had a failed enqueue,
-   * returning the syncLogId of the FAILED SyncLog so the caller can retry enqueue.
-   * Returns null if the screening is not GPS, or if no FAILED SyncLog exists.
+   * Checks whether an existing screening is GPS-sourced, belongs to the caller's
+   * work region, and had a failed enqueue. Returns the syncLogId of the FAILED
+   * SyncLog so the caller can retry enqueue.
    *
    * The GPS coordinates are NOT re-read from the DB here — the caller supplies them
    * from the validated payload (same hash confirmed before this call).
    */
-  async findGpsForRetry(screeningId: string): Promise<{ syncLogId: string } | null> {
+  async findGpsForRetry(
+    screeningId: string,
+    assignedRegionId: string
+  ): Promise<{ syncLogId: string } | null> {
 
-    // Confirm the screening row exists and is GPS-sourced
+    // Confirm the screening exists, is GPS-sourced, and belongs to the authorized region
     const screening = await this.model.findUnique({
       where: { screeningId },
-      select: { locationSource: true },
-    }) as { locationSource: string } | null;
+      select: {
+        locationSource: true,
+        child: {
+          select: { assignedRegionId: true },
+        },
+      },
+    }) as { locationSource: string; child: { assignedRegionId: string | null } } | null;
 
-    if (!screening || screening.locationSource !== "GPS") return null;
+    if (
+      !screening ||
+      screening.locationSource !== "GPS" ||
+      screening.child.assignedRegionId !== assignedRegionId
+    ) {
+      return null;
+    }
 
     // Find the most recent FAILED SyncLog for this screening
     const failedLog = await prisma.syncLog.findFirst({
@@ -335,7 +368,7 @@ export class ScreeningRepository extends BaseRepository<Screening> {
     input: InsertScreeningInput,
     logData: ScreeningSyncLogData
   ): Promise<InsertScreeningResult> {
-    const { syncLogId, submittedByUserId, payloadHash, processingStatus } = logData;
+    const { syncLogId, submittedByUserId, payloadHash, processingStatus, authorizedRegionId } = logData;
 
     try {
       if (input.locationSource === "MANUAL") {
@@ -430,21 +463,40 @@ export class ScreeningRepository extends BaseRepository<Screening> {
 
       return { status: "INSERTED" };
     } catch (err) {
-      if (isUniqueViolation(err)) {
-        const existing = await this.findIdempotencyRecord(input.screeningId);
+      if (!isUniqueViolation(err)) throw err;
 
-        if (!existing) {
-          
-          // Race condition: PK exists but SyncLog not yet committed — treat as duplicate
-          return { status: "ALREADY_RECEIVED", processingStatus: "NOT_REQUIRED" };
-        }
-
-        return existing.payloadHash === payloadHash
-          ? { status: "ALREADY_RECEIVED", processingStatus: existing.processingStatus }
-          : { status: "CONFLICT" };
+      // Only screening_id PK violations are legitimate duplicate screenings;
+      // unknown or unrelated unique constraints must surface as SERVER_ERROR.
+      const violation = parseUniqueViolation(err);
+      if (!isScreeningIdPkViolation(violation)) {
+        throw err;
       }
 
-      throw err;
+      const existing = await this.findIdempotencyRecord(input.screeningId);
+      if (!existing) {
+        throw err;
+      }
+
+      if (existing.assignedRegionId !== authorizedRegionId) {
+        return { status: "FORBIDDEN_REGION" };
+      }
+
+      return existing.payloadHash === payloadHash
+        ? { status: "ALREADY_RECEIVED", processingStatus: existing.processingStatus }
+        : { status: "CONFLICT" };
     }
   }
+}
+
+function isScreeningIdPkViolation(violation: UniqueViolationMeta): boolean {
+  if (violation.modelName !== null && violation.modelName !== "screening") {
+    return false;
+  }
+  if (violation.targets.length !== 1) return false;
+  const target = violation.targets[0];
+  return (
+    target === "screening_id" ||
+    target === "screeningid" ||
+    target === "screenings_pkey"
+  );
 }

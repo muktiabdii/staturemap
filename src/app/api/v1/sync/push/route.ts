@@ -25,19 +25,24 @@ export const POST = role(NAKES_ROLES, async (req: NextRequest, _ctx, authUser: A
 
   const { children, screenings } = parsed.data;
 
-  // 1. Process children first
-  const childResults = await SyncService.processChildren(authUser, children);
+  try {
+    // 1. Process children first
+    const childResults = await SyncService.processChildren(authUser, children);
 
-  // 2. Process screenings independently of child push results
-  const screeningResults = await SyncService.processScreenings(authUser, screenings);
+    // 2. Process screenings independently of child push results
+    const screeningResults = await SyncService.processScreenings(authUser, screenings);
 
-  return NextResponse.json(
-    {
-      results: {
-        children: childResults,
-        screenings: screeningResults,
+    return NextResponse.json(
+      {
+        results: {
+          children: childResults,
+          screenings: screeningResults,
+        },
       },
-    },
-    { status: 200 }
-  );
+      { status: 200 }
+    );
+  } catch (err) {
+    console.error("[POST /api/v1/sync/push]", err instanceof Error ? err.name : "UnknownError");
+    return errorResponse("Terjadi kesalahan pada server", 500);
+  }
 });

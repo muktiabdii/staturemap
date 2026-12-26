@@ -54,3 +54,22 @@ export function isUniqueViolation(err: unknown): boolean {
     err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002"
   );
 }
+
+/** Normalized Prisma P2002 metadata (modelName + target columns/constraint). */
+export type UniqueViolationMeta = {
+  modelName: string | null;
+  targets: string[];
+};
+
+export function parseUniqueViolation(err: unknown): UniqueViolationMeta {
+  const meta = (err as { meta?: { modelName?: unknown; target?: unknown } } | null)?.meta;
+  const modelName = typeof meta?.modelName === "string" ? meta.modelName.toLowerCase() : null;
+  const rawTarget = meta?.target;
+  const list = Array.isArray(rawTarget)
+    ? rawTarget
+    : typeof rawTarget === "string"
+      ? [rawTarget]
+      : [];
+  const targets = list.map((t) => String(t).replaceAll('"', "").trim().toLowerCase());
+  return { modelName, targets };
+}
