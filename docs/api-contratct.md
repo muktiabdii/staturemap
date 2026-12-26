@@ -164,7 +164,7 @@ Aturan field:
 | Entitas | Field | Aturan |
 | --- | --- | --- |
 | children | `child_id`, `change_id` | UUID dari aplikasi. `change_id` baru untuk **setiap** operasi perubahan |
-| children | `base_version` | Integer `>= 0`: versi server terakhir yang diketahui perangkat. `0` = membuat profil baru; `> 0` = memperbarui profil existing dan harus sama dengan `server_version` di server. Kosong hanya diterima sebagai create klien lama jika `child_id` belum ada (lihat "Pengecualian kompatibilitas"). Negatif/non-integer → `VALIDATION_ERROR`. Tidak ikut `payload_hash` |
+| children | `base_version` | Integer `>= 0` (opsional, `null` eksplisit dinormalkan menjadi `undefined`): versi server terakhir yang diketahui perangkat. `0` = membuat profil baru; `> 0` = memperbarui profil existing dan harus sama dengan `server_version` di server. Kosong/`null` hanya diterima sebagai create klien lama jika `child_id` belum ada (lihat "Pengecualian kompatibilitas"). Negatif/non-integer → `VALIDATION_ERROR`. Tidak ikut `payload_hash` |
 | children | `name`, `address` | wajib, string |
 | children | `date_of_birth` | `YYYY-MM-DD` |
 | screenings | `age_months` | integer 0–60 |
@@ -211,7 +211,7 @@ Respons `200`:
 }
 ```
 
-- Urutan hasil sama dengan urutan item pada request. `entity_id` bisa `null` jika item tidak punya ID yang valid (hasil `REJECTED` dengan `VALIDATION_FAILED`).
+- Urutan hasil sama dengan urutan item pada request. Jika validasi bentuk gagal dan `child_id`/`change_id` tidak tersedia atau bukan string, implementasi saat ini mengembalikan string kosong `""` dengan `receipt_status = "REJECTED"` dan `error_code = "VALIDATION_ERROR"`.
 - `change_id`, `server_version`, dan `server_record` hanya ada pada hasil `children`. Ketiganya selalu hadir pada hasil profil; nilai `null` berarti tidak berlaku.
 - `server_version`: `ACCEPTED` → versi baru profil; `ALREADY_RECEIVED` → versi hasil operasi yang dulu diterapkan; `VERSION_CONFLICT`, `BASE_VERSION_REQUIRED`, dan `CHILD_INACTIVE` → versi server saat ini; selain itu `null`. Setelah `ACCEPTED`, aplikasi memakai nilai ini sebagai `base_version` edit berikutnya.
 - `server_record`: snapshot profil terbaru di server, **wajib** pada `VERSION_CONFLICT` dan `BASE_VERSION_REQUIRED`, juga disertakan pada `CHILD_INACTIVE` sebagai informasi. Bentuknya sama dengan item `sync/pull`: `child_id`, `name`, `date_of_birth`, `gender`, `address`, `record_status`, `server_version`, `updated_at`. Tidak pernah ada untuk `FORBIDDEN_REGION` atau `IDEMPOTENCY_CONFLICT`, dan tidak disimpan di `sync_logs`.
@@ -237,7 +237,7 @@ Aturan evaluasi aplikasi, berurutan: (1) `error_code` ∈ {`VERSION_CONFLICT`, `
 - Aplikasi versi lama yang memetakan hanya dengan `receipt_status` (`REJECTED`/`CONFLICT` → `FAILED`) tetap aman: data server tidak tertimpa.
 - Status profil dan status skrining terpisah. Hasil profil hanya ditentukan oleh item profil itu sendiri. Kegagalan skrining, termasuk `QUEUE_ENQUEUE_FAILED` (`receipt_status = ACCEPTED`, `processing_status = FAILED`), tidak mengubah profil yang sudah `ACCEPTED`/`SYNCED`, dan tidak membuat skrining itu sendiri `FAILED` di sisi penerimaan.
 
-Aturan penentuan hasil: `docs/domain-rules.md` bagian 1, 1A, 2, 3, dan 5. Pemetaan status skrining tetap berbasis `receipt_status`: `ACCEPTED`/`ALREADY_RECEIVED` → `SYNCED`, `REJECTED`/`CONFLICT` → `FAILED`.
+Aturan penentuan hasil: `docs/domain-rules.md` bagian 1, 1A, 2, 3, dan 5. Pemetaan status skrining tetap berbasis `receipt_status`: `ACCEPTED`/`ALREADY_RECEIVED` → `SYNCED`, `REJECTED`/`CONFLICT` → `FAILED`. Catatan implementasi aktual: pada `CONFLICT` skrining (`screening_id` sama, payload beda), `error_code` saat ini masih `null` (berbeda dengan profil anak yang mengembalikan `IDEMPOTENCY_CONFLICT` atau `VERSION_CONFLICT`).
 
 Untuk profil, aplikasi mencocokkan `change_id` pada hasil dengan `pending_change_id` lokal sebelum memproses `receipt_status`; jika berbeda (profil sudah diedit lagi), hasil diabaikan.
 
@@ -294,7 +294,8 @@ Contoh `BASE_VERSION_REQUIRED` (update profil existing tanpa `base_version`; `se
 
 #### Optimistic Concurrency Control (OCC) profil
 
-- `server_version` adalah integer yang dikelola backend: profil baru `1`; setiap perubahan berhasil (push Nakes, Admin PATCH, Admin deactivate) menaikkannya `1`. Update push diterapkan hanya jika `base_version` sama dengan `server_version`; jika tidak, update **ditolak** dan data server tidak berubah. Tidak ada automatic merge.
+- `server_version` adalah integer yang dikelola backend (`children.server_version`, default `1`; migration `20261226110800_add_child_server_version_occ`): profil baru `1`; setiap perubahan berhasil (push Nakes, Admin PATCH, Admin deactivate saat transisi `ACTIVE → INACTIVE`) menaikkannya `1` secara atomik. Update push diterapkan hanya jika `base_version` sama dengan `server_version`; jika tidak, update **ditolak** dan data server tidak berubah. Tidak ada automatic merge.
+- `profile_change_operations` mencatat `base_version` (`INTEGER NULL`, `>= 0`) dan `result_version` (`INTEGER NULL`, `>= 1`) untuk operasi yang berhasil diterapkan.
 - `base_version = 0` untuk membuat profil baru; `base_version > 0` untuk update. `base_version = 0` pada `child_id` yang sudah ada menghasilkan `VERSION_CONFLICT`.
 - `change_id` tetap menjadi kunci idempotensi dan diperiksa lebih dulu: `change_id` sama + payload sama → `ALREADY_RECEIVED` (walaupun `base_version` sudah usang); `change_id` sama + payload beda → `IDEMPOTENCY_CONFLICT`. Dua penyebab ini berbeda dengan `VERSION_CONFLICT` (`child_id` yang sama, profil sudah berubah di server).
 - Hasil `CONFLICT`/`REJECTED` tidak dicatat sebagai operasi yang diterapkan, sehingga aplikasi dapat mengirim ulang (dengan `change_id` baru) setelah konflik diselesaikan.
@@ -316,7 +317,7 @@ Aplikasi versi baru selalu mengirim `base_version = 0` untuk create. Agar aplika
 | `IDEMPOTENCY_CONFLICT` | `CONFLICT` | `change_id` sama dengan payload berbeda. Android: `FAILED` |
 | `DUPLICATE_CHILD_IN_BATCH` | `REJECTED` | `child_id` yang sama muncul lebih dari sekali dalam `children`; seluruh kemunculan ditolak |
 | `CHILD_NOT_FOUND` | `REJECTED` | Profil induk skrining tidak ada di server, atau update profil dengan `base_version > 0` untuk `child_id` yang tidak ada |
-| `WORK_REGION_NOT_FOUND` | `REJECTED` | Wilayah kerja Nakes tidak ditemukan di DB |
+| `WORK_REGION_NOT_FOUND` | `REJECTED` | Wilayah kerja Nakes tidak ditemukan di DB (berlaku untuk push profil serta skrining GPS dan MANUAL) |
 | `MANUAL_REGION_MISMATCH` | `REJECTED` | Kode wilayah manual tidak ada, bukan level `VILLAGE`, atau bukan wilayah kerja Nakes |
 | `VALIDATION_ERROR` | `REJECTED` | Bentuk/nilai field tidak valid (gagal validasi Zod) |
 | `SERVER_ERROR` | `REJECTED` | Gagal menyimpan data karena kesalahan server. Sementara: Android mengulang maksimal 5 kali |
@@ -349,7 +350,7 @@ Query:
 
 | Param | Keterangan |
 | --- | --- |
-| `cursor` | Opsional. Nilai opak dari `next_cursor` sebelumnya. Tanpa `cursor` = tarik dari awal |
+| `cursor` | Opsional. Nilai opak Base64URL JSON `{ updatedAt, childId }` dari `next_cursor` sebelumnya. `updatedAt` harus ISO 8601 ber-offset dengan presisi maks 6 digit pecahan (mikrodetik), dan `childId` harus UUID RFC (`z.uuid()`). Cursor non-kosong yang tidak valid → `400` (`"Cursor tidak valid"`). Tanpa `cursor` / `cursor=""` = full pull dari awal |
 
 Respons `200`:
 
@@ -367,7 +368,7 @@ Respons `200`:
       "updated_at": "2026-11-12T03:10:00Z"
     }
   ],
-  "next_cursor": "eyJ1cGRhdGVkX2F0IjoiMjAyNi0xMS0xMlQwMzoxMDowMFoifQ",
+  "next_cursor": "eyJ1cGRhdGVkQXQiOiIyMDI2LTExLTEyVDAzOjEwOjAwLjEyMzQ1NloiLCJjaGlsZElkIjoiOWExZjAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIn0",
   "has_more": false
 }
 ```
@@ -376,6 +377,9 @@ Respons `200`:
 - Hanya profil di wilayah kerja Nakes yang terautentikasi.
 - Aplikasi menyimpan `next_cursor` ke `sync_state` **setelah** seluruh data halaman berhasil diterapkan ke Room.
 - Setiap item membawa `server_version`. Setiap kenaikan versi ikut memperbarui `updated_at`, sehingga cursor `(updated_at, child_id)` tetap valid. Profil hasil push perangkat sendiri akan muncul lagi dengan versi yang sama; aplikasi membandingkan versi untuk mengabaikannya.
+- Pagination: `PULL_LIMIT = 50` (fetch `51` untuk mendeteksi `has_more`), diurutkan `ORDER BY updated_at ASC, child_id ASC`.
+- Presisi timestamp cursor: backend membangun `next_cursor` dari kolom PostgreSQL `cursor_updated_at` (`to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`) dan membandingkan `(updated_at, child_id) > (cursor.updatedAt::timestamptz, cursor.childId::uuid)` agar presisi mikrodetik `TIMESTAMPTZ(6)` tidak hilang di JavaScript `Date`. Field `updated_at` di setiap item respons tetap memakai `toISOString()`.
+- Cursor lama berpresisi milidetik tetap diterima oleh `pullCursorSchema` selama memenuhi format ISO 8601 ber-offset dan UUID valid.
 - Perilaku sisi aplikasi: profil lokal berstatus `PENDING`/`SYNCING`/`FAILED`/`CONFLICT` tidak ditimpa; versi server disimpan di `pending_server_changes`.
 - Setelah backend OCC dirilis, aplikasi baru melakukan pull penuh satu kali (reset cursor) agar profil lama memperoleh `server_version`.
 - Profil `INACTIVE` tetap ditarik agar riwayat dapat ditinjau; riwayat skrining lokal tidak dihapus.
