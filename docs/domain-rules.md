@@ -23,7 +23,7 @@ Jika ada yang ambigu atau bertentangan dengan PRD.md, tanyakan ke user — janga
 - Pemeriksaan idempotensi `change_id` selalu didahulukan sebelum pemeriksaan versi: pengiriman ulang `change_id` yang sudah diterapkan tetap `ALREADY_RECEIVED` walaupun `base_version` sudah usang.
 - Early idempotency check dilakukan **sebelum** transaksi dibuka. Jika `change_id` sudah ada, return langsung tanpa transaksi.
 - Dalam transaksi: buat atau perbarui `children` dulu (update bersyarat versi, bagian 1A), lalu insert `profile_change_operations`. Urutan ini wajib karena `profile_change_operations.child_id` adalah FK ke `children`.
-- Race condition: jika dua request bersamaan lolos early check dan bertabrakan di PK `change_id`, yang kalah re-read record existing dan return `ALREADY_RECEIVED`/`IDEMPOTENCY_CONFLICT`. Jika update bersyarat versi gagal, `change_id` diperiksa ulang **sebelum** memutuskan `VERSION_CONFLICT`, sehingga pengiriman ulang yang sama dan bersamaan tetap `ALREADY_RECEIVED`.
+- Race condition: jika dua request bersamaan lolos early check dan bertabrakan di PK `change_id`, yang kalah re-read record existing dan return `ALREADY_RECEIVED`/`IDEMPOTENCY_CONFLICT`. Penanganan `P2002` (`parseUniqueViolation`) memeriksa `meta.modelName` (bila ada) dan kecocokan persis single-column PK/constraint (`change_id`/`changeid`/`profile_change_operations_pkey` vs `child_id`/`childid`/`children_pkey`); target komposit atau tidak dikenal dilempar ulang. Jika update bersyarat versi gagal, `change_id` diperiksa ulang **sebelum** memutuskan `VERSION_CONFLICT`, sehingga pengiriman ulang yang sama dan bersamaan tetap `ALREADY_RECEIVED`.
 - `profile_change_operations` menyimpan `base_version` dan `result_version` operasi yang diterapkan. `ALREADY_RECEIVED` mengembalikan `result_version` tersimpan sebagai `server_version` (baris lama yang `NULL` memakai versi profil saat ini).
 - Hasil `CONFLICT` dan `REJECTED` tidak dicatat di `profile_change_operations`, sehingga klien dapat mengirim ulang setelah konflik diselesaikan.
 - Payload yang ditolak validasi tidak dicatat di `profile_change_operations`.
@@ -33,21 +33,27 @@ Jika ada yang ambigu atau bertentangan dengan PRD.md, tanyakan ke user — janga
 
 Berlaku untuk `children` (kebutuhan: PRD risiko "perubahan server yang menimpa perubahan lokal", WEB-01, WEB-10, MOB-08). Menggantikan aturan lama "profil: last-write-wins".
 
-- **`server_version`**: integer dikelola backend pada `children.server_version`. Profil baru bernilai `1`. Setiap perubahan profil yang berhasil menaikkannya tepat `1`: push Nakes, Admin PATCH, dan Admin deactivate. Klien tidak pernah menentukan nilainya.
+- **`server_version`**: integer dikelola backend pada `children.server_version` (migration `20261226110800_add_child_server_version_occ`; constraint `children_server_version_check` `>= 1`, `profile_change_operations_base_version_check` `IS NULL OR >= 0`, `profile_change_operations_result_version_check` `IS NULL OR >= 1`). Profil baru bernilai `1`. Setiap perubahan profil yang berhasil menaikkannya tepat `1`: push Nakes, Admin PATCH, dan Admin deactivate (hanya saat transisi `ACTIVE → INACTIVE`). Seed (`prisma/seeds/index.ts`) juga menyetel `1` saat create dan increment `1` saat update. Method generik `update`/`upsert`/`delete` pada `ChildRepository` di-override agar melempar error. Klien tidak pernah menentukan nilainya.
 - **`base_version`** (field request push profil): versi server terakhir yang diketahui perangkat.
   - `0` → membuat profil baru (`child_id` belum ada di server). Klien versi baru selalu mengirim `0` untuk create.
   - `> 0` → memperbarui profil existing; harus sama dengan `server_version` saat ini.
   - Kosong → hanya diterima untuk **create klien lama** dan hanya jika `child_id` belum ada. Jika `child_id` sudah ada, hasilnya `REJECTED` / `BASE_VERSION_REQUIRED` beserta `server_record`. Pengecualian kompatibilitas ini tidak pernah mengizinkan update tanpa versi.
   - Negatif atau bukan integer → `REJECTED` / `VALIDATION_ERROR`.
   - `base_version` tidak ikut dalam `payload_hash`.
-- **Urutan evaluasi** push profil: (1) validasi bentuk; (2) duplikat `child_id` dalam batch; (3) pemeriksaan `change_id` (idempotensi); (4) wilayah kerja Nakes (`FORBIDDEN_REGION`); (5) profil `INACTIVE` (`CHILD_INACTIVE`); (6) `base_version` kosong pada profil existing (`BASE_VERSION_REQUIRED`); (7) versi tidak cocok (`VERSION_CONFLICT`); (8) terapkan.
-- **Atomik**: pemeriksaan versi dan update dilakukan dalam satu statement bersyarat (`WHERE child_id, assigned_region_id, record_status = ACTIVE, server_version = base_version`), bukan baca-lalu-tulis. Kenaikan versi oleh Admin juga satu statement. Tidak ada panggilan jaringan di dalam transaksi.
+- **Urutan evaluasi** push profil:
+  1. validasi bentuk (`pushChildSchema` → `VALIDATION_ERROR`);
+  2. duplikat `child_id` (case-insensitive) di antara item valid bentuk (`DUPLICATE_CHILD_IN_BATCH`);
+  3. keberadaan wilayah kerja Nakes (`WORK_REGION_NOT_FOUND`);
+  4. pemeriksaan `change_id` (idempotensi: `ALREADY_RECEIVED` / `IDEMPOTENCY_CONFLICT`);
+  5. di dalam transaksi: bila anak belum ada, `base_version > 0` → `CHILD_NOT_FOUND`, `0`/kosong → `createMany(skipDuplicates)` (`server_version = 1`); bila anak sudah ada dan `base_version > 0`, conditional `updateMany`;
+  6. bila write 0 baris (atau `base_version` kosong/`0` pada anak existing), klasifikasi ulang berurutan: `change_id` → keberadaan (`CHILD_NOT_FOUND`) → wilayah (`FORBIDDEN_REGION`, tanpa snapshot) → `INACTIVE` (`CHILD_INACTIVE`, dengan snapshot) → `base_version` kosong (`BASE_VERSION_REQUIRED`, dengan snapshot) → versi tidak cocok (`VERSION_CONFLICT`, dengan snapshot).
+- **Atomik**: pemeriksaan versi dan update dilakukan dalam satu statement bersyarat (`WHERE child_id, assigned_region_id, record_status = ACTIVE, server_version = base_version`), bukan baca-lalu-tulis, dengan `updated_at` diisi eksplisit bersama increment `server_version`. Kenaikan versi oleh Admin juga satu statement (`deactivateByAdmin` memakai `updateMany` bersyarat `record_status = ACTIVE` dan mengisi `updated_at` eksplisit). Tidak ada panggilan jaringan di dalam transaksi.
 - **Tidak ada automatic merge.** Update basi ditolak dan tidak pernah menimpa data server. Penyelesaian konflik dilakukan di sisi aplikasi.
 - **`server_record`**: snapshot profil terbaru di server, wajib ada pada `VERSION_CONFLICT` dan `BASE_VERSION_REQUIRED`; berisi `child_id`, `name`, `date_of_birth`, `gender`, `address`, `record_status`, `server_version`, `updated_at`. Snapshot hanya diberikan untuk profil di wilayah kerja Nakes yang terautentikasi, dan **tidak pernah** disimpan di `sync_logs`.
 - **Nakes tidak boleh mengedit profil `INACTIVE`**: `REJECTED` / `CHILD_INACTIVE` (disertai `server_record`). Admin tetap dapat memperbarui profil `INACTIVE`.
 - **Wilayah**: update Nakes wajib memvalidasi `assigned_region_id` profil terhadap wilayah kerja dari token. Profil di wilayah lain → `REJECTED` / `FORBIDDEN_REGION` tanpa snapshot.
 - **Duplikat dalam batch**: jika `child_id` yang sama muncul lebih dari sekali dalam satu `children`, **seluruh** kemunculannya ditolak dengan `REJECTED` / `DUPLICATE_CHILD_IN_BATCH`; tidak ada yang diterapkan dan tidak ada `change_id` yang dicatat. Perbandingan `child_id` tidak peka huruf besar/kecil.
-- **Pull**: setiap item membawa `server_version`. Setiap kenaikan `server_version` wajib ikut memperbarui `updated_at` agar cursor pull tetap benar; `children` tidak boleh diubah lewat raw SQL.
+- **Pull**: setiap item membawa `server_version`. Setiap kenaikan `server_version` wajib ikut memperbarui `updated_at` agar cursor `(updated_at, child_id)` tetap benar. Cursor internal memakai `cursor_updated_at` dari PostgreSQL (`to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`) untuk menjaga presisi mikrodetik `TIMESTAMPTZ(6)`, terpisah dari `updated_at` di respons profil (`toISOString()`). Query cursor divalidasi dengan `pullCursorSchema` (ISO 8601 ber-offset maks 6 digit pecahan dan UUID RFC via `z.uuid()`). Tidak boleh ada raw SQL yang memodifikasi `children` tanpa menaikkan versi.
 - **Skrining independen**: hasil push profil (`ACCEPTED`, `CONFLICT`, `REJECTED` apa pun, termasuk `VERSION_CONFLICT` dan `BASE_VERSION_REQUIRED`) tidak otomatis menolak skrining. Lihat bagian 3 dan 4.
 
 ## 2. Status Penerimaan ≠ Status Pemrosesan (NFR-REL-04)
@@ -81,7 +87,7 @@ Berlaku untuk `children` (kebutuhan: PRD risiko "perubahan server yang menimpa p
 - Maks 50 profil dan 100 skrining per permintaan; lebih dari itu → `400`.
 - Setiap entitas diproses **independen**; kegagalan satu entitas tidak menggagalkan entitas lain.
 - Profil diproses lebih dulu, lalu skrining. Profil baru dan skriningnya boleh dikirim dalam satu permintaan.
-- Skrining divalidasi **independen** dari hasil push profil dalam batch yang sama. Penentunya hanya keadaan profil di server saat skrining diproses: profil ada (`CHILD_NOT_FOUND`), berada di wilayah kerja Nakes (`FORBIDDEN_REGION`), dan `ACTIVE` (`CHILD_INACTIVE`). `VERSION_CONFLICT`, `BASE_VERSION_REQUIRED`, `DUPLICATE_CHILD_IN_BATCH`, atau penolakan edit profil lainnya tidak menolak skrining jika profil tetap ada, valid, dan dapat diakses.
+- Skrining divalidasi **independen** dari hasil push profil dalam batch yang sama. Setelah idempotency check `screening_id`, urutan pemeriksaan adalah: wilayah kerja Nakes tersedia (`WORK_REGION_NOT_FOUND`, berlaku untuk GPS dan MANUAL), profil ada (`CHILD_NOT_FOUND`), berada di wilayah kerja Nakes (`FORBIDDEN_REGION`), dan `ACTIVE` (`CHILD_INACTIVE`). `VERSION_CONFLICT`, `BASE_VERSION_REQUIRED`, `DUPLICATE_CHILD_IN_BATCH`, atau penolakan edit profil lainnya tidak menolak skrining jika profil tetap ada, valid, dan dapat diakses.
 
 ## 4. Profil & Skrining
 
@@ -150,7 +156,7 @@ Prefiks `/api/v1`. Format JSON, bearer access token.
 
 - Prisma tidak mendukung `geometry` secara native: gunakan `Unsupported("geometry(Point, 4326)")` untuk `screenings.location` dan tipe geometry untuk `administrative_regions.boundary`.
 - Ekstensi PostGIS dan indeks GiST dibuat lewat **migrasi SQL manual**, bukan dari `schema.prisma`.
-- Query spasial raw (`$queryRaw`) HANYA di `SpatialRepository` (`src/server/repositories/spatial.repository.ts`) dan WAJIB parameterized (tagged template), tidak boleh string-concatenate.
+- Query spasial raw (`$queryRaw`) HANYA di `SpatialRepository` (`src/server/repositories/spatial.repository.ts`) dan WAJIB parameterized (tagged template), tidak boleh string-concatenate. Pengecualian non-spasial yang ada: `ChildRepository.findForPull` (keyset cursor `(updated_at, child_id)` dan `to_char` mikrodetik), juga wajib parameterized.
 - Foreign key memakai `onDelete: Restrict`. Tidak memakai `deletedAt`; penonaktifan via `record_status`/`account_status`.
 - Nilai domain: `gender` (`MALE|FEMALE`), `classification` (`SEVERELY_STUNTED|STUNTED|NORMAL|TALL`), `location_source` (`GPS|MANUAL`), `age_months` 0–60, `height_cm` > 0.
 

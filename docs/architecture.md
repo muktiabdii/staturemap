@@ -159,6 +159,7 @@ stature-backend/                  ← nama repo menyesuaikan
 │   │   │   ├── user/user.service.ts
 │   │   │   ├── child/child.service.ts
 │   │   │   ├── sync/sync.service.ts
+│   │   │   ├── sync/pull.service.ts
 │   │   │   ├── region/region.service.ts
 │   │   │   └── map/map.service.ts      ← peta Admin & agregat publik
 │   │   ├── validators/
@@ -195,7 +196,7 @@ stature-backend/                  ← nama repo menyesuaikan
 ├── docs/
 │   ├── architecture.md           ← file ini
 │   ├── domain-rules.md
-│   └── api-contract.md
+│   └── api-contratct.md          ← ejaan file aktual, jangan diubah namanya
 ├── PRD.md
 ├── AGENTS.md
 ├── docker-compose.yml
@@ -250,23 +251,46 @@ datasource db {
 }
 
 model Child {
-  id                 String   @id @map("child_id") @db.Uuid
-  name               String
-  dateOfBirth        DateTime @map("date_of_birth") @db.Date
-  gender             String   // MALE | FEMALE
-  address            String
-  assignedRegionCode String   @map("assigned_region_code")
-  createdByUserId    String   @map("created_by_user_id") @db.Uuid
-  updatedByUserId    String?  @map("updated_by_user_id") @db.Uuid
-  recordStatus       String   @default("ACTIVE") @map("record_status") // ACTIVE | INACTIVE
-  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz
+  childId          String       @id @map("child_id") @db.Uuid
+  name             String       @db.VarChar(255)
+  dateOfBirth      DateTime     @map("date_of_birth") @db.Date
+  gender           Gender
+  address          String       @db.Text
+  assignedRegionId String?      @map("assigned_region_id") @db.Uuid
+  createdByUserId  String       @map("created_by_user_id") @db.Uuid
+  updatedByUserId  String?      @map("updated_by_user_id") @db.Uuid
+  recordStatus     RecordStatus @default(ACTIVE) @map("record_status")
+  serverVersion    Int          @default(1) @map("server_version")
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  region     AdministrativeRegion @relation(fields: [assignedRegionCode], references: [regionCode], onDelete: Restrict)
-  screenings Screening[]
+  assignedRegion          AdministrativeRegion?    @relation(fields: [assignedRegionId], references: [id], onDelete: Restrict)
+  createdBy               User                     @relation("ChildCreatedBy", fields: [createdByUserId], references: [userId], onDelete: Restrict)
+  updatedBy               User?                    @relation("ChildUpdatedBy", fields: [updatedByUserId], references: [userId], onDelete: Restrict)
+  screenings              Screening[]
+  syncLogs                SyncLog[]
+  profileChangeOperations ProfileChangeOperation[]
 
-  @@index([assignedRegionCode, recordStatus])
+  @@index([assignedRegionId, recordStatus])
+  @@index([assignedRegionId, updatedAt, childId])
   @@map("children")
+}
+
+model ProfileChangeOperation {
+  changeId          String   @id @map("change_id") @db.Uuid
+  childId           String   @map("child_id") @db.Uuid
+  submittedByUserId String   @map("submitted_by_user_id") @db.Uuid
+  payloadHash       String   @map("payload_hash") @db.VarChar(255)
+  baseVersion       Int?     @map("base_version")
+  resultVersion     Int?     @map("result_version")
+  appliedAt         DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
+
+  child       Child @relation(fields: [childId], references: [childId], onDelete: Restrict)
+  submittedBy User  @relation(fields: [submittedByUserId], references: [userId], onDelete: Restrict)
+
+  @@index([childId])
+  @@index([submittedByUserId])
+  @@map("profile_change_operations")
 }
 
 model Screening {
@@ -297,6 +321,15 @@ model Screening {
 ```
 
 > Karena `location` bertipe `Unsupported`, kolom ini **tidak bisa** dibaca/ditulis lewat Prisma Client biasa. Penulisan dan pembacaannya lewat `$queryRaw`/`$executeRaw` di repository (lihat bagian Query Spasial).
+
+### Migration OCC (`20261226110800_add_child_server_version_occ`)
+
+Migrasi SQL manual untuk Optimistic Concurrency Control pada profil anak:
+
+- `children.server_version`: `INTEGER NOT NULL DEFAULT 1` dengan constraint `children_server_version_check` (`CHECK ("server_version" >= 1)`).
+- `profile_change_operations.base_version`: `INTEGER NULL` dengan constraint `profile_change_operations_base_version_check` (`CHECK ("base_version" IS NULL OR "base_version" >= 0)`).
+- `profile_change_operations.result_version`: `INTEGER NULL` dengan constraint `profile_change_operations_result_version_check` (`CHECK ("result_version" IS NULL OR "result_version" >= 1)`).
+- Kolom `updated_at` data lama tidak diubah saat migrasi; baris existing otomatis mendapat `server_version = 1` dan baris `profile_change_operations` lama tetap `NULL`.
 
 ### Migrasi manual PostGIS
 
@@ -389,61 +422,29 @@ export class ChildRepository extends BaseRepository<Child> {
 }
 ```
 
-### Operasi atomik (transaksi)
+### Operasi atomik & OCC (`ChildRepository`)
 
 Operasi yang harus atomik ditulis sebagai method repository dengan `prisma.$transaction`. **Jangan** melakukan panggilan jaringan (termasuk enqueue ke Redis) di dalam transaksi.
 
-```typescript
-// Di ChildRepository — idempotensi perubahan profil (aturan: docs/domain-rules.md bagian 1)
-async applyChange(input: ApplyChangeInput): Promise<ApplyChangeResult> {
-  // 1. Early idempotency check — avoids opening a transaction for duplicates
-  const existing = await prisma.profileChangeOperation.findUnique({
-    where: { changeId: input.changeId },
-    select: { payloadHash: true },
-  });
-  if (existing) {
-    return existing.payloadHash === input.payloadHash
-      ? { status: "ALREADY_RECEIVED" }
-      : { status: "CONFLICT" };
-  }
+Implementasi aktual `ChildRepository` (`src/server/repositories/child/child.repository.ts`):
 
-  try {
-    await prisma.$transaction(async (tx) => {
-      // 2. Upsert Child first — ProfileChangeOperation has FK to children
-      await tx.child.upsert({
-        where: { childId: input.childId },
-        create: { /* ...profil, assignedRegionId dari akun, createdByUserId dari token */ },
-        update: { /* ...profil, updatedByUserId dari token */ },
-      });
-      // 3. Insert ProfileChangeOperation — changeId PK throws P2002 on duplicate
-      await tx.profileChangeOperation.create({
-        data: {
-          changeId: input.changeId,
-          childId: input.childId,
-          submittedByUserId: input.submittedByUserId,
-          payloadHash: input.payloadHash,
-        },
-      });
-    });
-    return { status: "ACCEPTED" };
-  } catch (err) {
-    if (isUniqueViolation(err)) {
-      // Race condition: re-read to determine outcome
-      const raceExisting = await prisma.profileChangeOperation.findUnique({
-        where: { changeId: input.changeId },
-        select: { payloadHash: true },
-      });
-      if (!raceExisting) throw err;
-      return raceExisting.payloadHash === input.payloadHash
-        ? { status: "ALREADY_RECEIVED" }
-        : { status: "CONFLICT" };
-    }
-    throw err;
-  }
-}
-```
+- **Blokir mutator generik**: `update()`, `upsert()`, dan `delete()` bawaan `BaseRepository` di-override agar melempar error, sehingga tidak ada jalur yang mengubah `Child` tanpa menaikkan `serverVersion`.
+- **`applyChange(input)`** (aturan lengkap: `docs/domain-rules.md` bagian 1 & 1A):
+  1. Early idempotency check (`resolveIdempotency`) di luar transaksi berdasarkan `changeId` + `payloadHash`. Sama → `ALREADY_RECEIVED` dengan `resultVersion` tersimpan (fallback ke `child.serverVersion` jika `NULL`); beda → `CONFLICT` / `IDEMPOTENCY_CONFLICT`.
+  2. Di dalam `prisma.$transaction`:
+     - Jika anak belum ada dan `baseVersion > 0` → `REJECTED` / `CHILD_NOT_FOUND`.
+     - Jika anak belum ada dan `baseVersion` `0` atau `null` → `tx.child.createMany({ skipDuplicates: true })` dengan `serverVersion: 1`, lalu `tx.profileChangeOperation.create` (`baseVersion: 0`, `resultVersion: 1`).
+     - Jika anak sudah ada dan `baseVersion > 0` → `tx.child.updateMany` bersyarat (`childId`, `assignedRegionId`, `recordStatus: ACTIVE`, `serverVersion: baseVersion`) dengan `serverVersion: { increment: 1 }` dan `updatedAt: new Date()` eksplisit. Jika `count === 1`, catat `ProfileChangeOperation` (`baseVersion`, `resultVersion = baseVersion + 1`).
+     - Jika write memengaruhi `0` baris (atau `baseVersion` `null`/`0` pada anak existing) → `classify()` membaca ulang secara berurutan: `change_id` (mencegah retry konkuren menjadi `VERSION_CONFLICT`) → keberadaan → wilayah (`FORBIDDEN_REGION`, tanpa snapshot) → `INACTIVE` (`CHILD_INACTIVE`, dengan snapshot) → `baseVersion === null` (`BASE_VERSION_REQUIRED`, dengan snapshot) → `baseVersion !== serverVersion` (`VERSION_CONFLICT`, dengan snapshot).
+  3. Penanganan `P2002` (`parseUniqueViolation`) memeriksa `meta.modelName` (bila ada) dan kecocokan persis single-column PK/constraint (`change_id`/`changeid`/`profile_change_operations_pkey` vs `child_id`/`childid`/`children_pkey`). Target komposit atau tidak dikenal dilempar ulang.
+- **`updateByAdmin`**: satu statement `update` dengan `serverVersion: { increment: 1 }` (`updatedAt` otomatis via Prisma `@updatedAt`). Admin tetap boleh memperbarui profil `INACTIVE`.
+- **`deactivateByAdmin`**: `prisma.child.updateMany` bersyarat `recordStatus: ACTIVE` dengan `serverVersion: { increment: 1 }` dan `updatedAt: new Date()` eksplisit, lalu baca ulang. Transisi `ACTIVE → INACTIVE` menaikkan versi tepat sekali; profil yang sudah `INACTIVE` bersifat idempoten tanpa kenaikan versi.
+- **`findForPull`**: parameterized `prisma.$queryRaw` yang mengembalikan `ChildPullRow` (`{ item, cursorUpdatedAt }`). Kolom `cursor_updated_at` diformat PostgreSQL via `to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')` untuk menjaga presisi mikrodetik `TIMESTAMPTZ(6)`, dan filter memakai `${cursor.updatedAt}::timestamptz`. `item.updated_at` tetap `toISOString()`.
+- **`findChildForValidation`**: mengembalikan `childId`, `recordStatus`, dan `assignedRegionId`.
+- **`findSnapshot`**: mengembalikan `ChildServerRecord` (bentuk sama dengan `ChildPullItem`).
+- **Seed** (`prisma/seeds/index.ts`): `prisma.child.upsert` menyetel `serverVersion: 1` pada `create` dan `serverVersion: { increment: 1 }` pada `update`.
 
-> `isUniqueViolation` mengecek `PrismaClientKnownRequestError` dengan `code === "P2002"`. Taruh helper-nya di `src/lib/utils.ts`.
+> `isUniqueViolation` mengecek `PrismaClientKnownRequestError` dengan `code === "P2002"` di `src/lib/utils.ts`.
 
 ### Daftarkan di index
 
@@ -469,54 +470,24 @@ Prinsip khusus project ini:
 - Pembatasan akses (wilayah kerja Nakes, peran Admin) diterapkan di service saat data diambil.
 - Untuk sync, kegagalan per entitas dikembalikan sebagai **hasil** (`REJECTED`/`CONFLICT` + `error_code`), tidak dilempar sebagai exception.
 
-### Contoh Service (sync profil)
+### Implementasi aktual (`SyncService` & `PullService`)
 
-```typescript
-// src/server/services/sync/sync.service.ts
-import { ChildRepository } from "@/server/repositories";
-import { hashPayload } from "@/lib/utils";
-import type { AuthUser } from "@/types/auth";
-import type { PushChildInput } from "@/server/validators";
-
-const childRepo = new ChildRepository();
-
-export class SyncService {
-  static async processChild(user: AuthUser, item: PushChildInput) {
-    // Authorization: Nakes may only write profiles in its own work region
-    const existing = await childRepo.findById(item.child_id);
-    if (user.role === "NAKES" && existing && existing.assignedRegionCode !== user.workRegionCode) {
-      return SyncService.result(item.child_id, item.change_id, "REJECTED", "FORBIDDEN_REGION");
-    }
-
-    const status = await childRepo.applyChange({
-      changeId: item.change_id,
-      childId: item.child_id,
-      userId: user.id,
-      regionCode: user.workRegionCode,
-      payloadHash: hashPayload(item), // hash of canonical payload without change_id
-      data: item,
-    });
-
-    return SyncService.result(item.child_id, item.change_id, status, null);
-  }
-
-  private static result(
-    entityId: string,
-    changeId: string | null,
-    receiptStatus: string,
-    errorCode: string | null,
-  ) {
-    return {
-      entity_id: entityId,
-      change_id: changeId,
-      receipt_status: receiptStatus,
-      processing_status: "NOT_REQUIRED",
-      error_code: errorCode,
-      error_message: null,
-    };
-  }
-}
-```
+- **`SyncService.processChildren`** (`src/server/services/sync/sync.service.ts`):
+  - Melakukan pra-pass validasi bentuk (`pushChildSchema.safeParse`) dan menghitung frekuensi `child_id.toLowerCase()` hanya di antara item valid bentuk.
+  - Item tidak valid → `REJECTED` / `VALIDATION_ERROR` (`entity_id`/`change_id` berupa string kosong `""` bila tidak tersedia/bukan string).
+  - Jika `child_id` muncul lebih dari sekali → **seluruh** kemunculannya ditolak `REJECTED` / `DUPLICATE_CHILD_IN_BATCH` tanpa diteruskan ke repository.
+  - Item valid dengan `child_id` unik diproses paralel (`Promise.all`), dengan urutan hasil tetap sama dengan urutan request.
+  - `payloadHash` dihitung dari `{ child_id, name, date_of_birth, gender, address }` (**tanpa** `change_id` dan **tanpa** `base_version`).
+  - `mapApplyChangeResult` memastikan `VERSION_CONFLICT` dan `BASE_VERSION_REQUIRED` selalu membawa `server_record` (jika tidak ada → `REJECTED` / `SERVER_ERROR`), serta `FORBIDDEN_REGION` tidak pernah membawa snapshot.
+  - `writeChildLog` hanya menulis metadata sinkronisasi (tidak pernah menyimpan `server_record` atau data pribadi anak).
+- **`SyncService.processScreenings`**:
+  - Divalidasi **independen** dari hasil push profil (tanpa `rejectedChildIds`).
+  - Setelah idempotency check `screening_id`, urutan validasi adalah `workRegion` (`WORK_REGION_NOT_FOUND`, berlaku untuk GPS dan MANUAL) → keberadaan anak (`CHILD_NOT_FOUND`) → wilayah anak (`FORBIDDEN_REGION`) → status anak (`CHILD_INACTIVE`).
+  - Kegagalan enqueue GPS hanya mengubah item skrining tersebut (`receipt_status = ACCEPTED`, `processing_status = FAILED`, `error_code = QUEUE_ENQUEUE_FAILED`), tidak memengaruhi hasil profil.
+- **`PullService`** (`src/server/services/sync/pull.service.ts`):
+  - `PULL_LIMIT = 50` (fetch `PULL_LIMIT + 1` untuk menentukan `has_more`).
+  - `decodeCursor` mendekode Base64URL JSON lalu memvalidasi dengan `pullCursorSchema` (mengembalikan `null` jika tidak valid).
+  - `encodeCursor` menyimpan `{ updatedAt: lastRow.cursorUpdatedAt, childId: lastRow.item.child_id }` menggunakan string timestamp mikrodetik dari PostgreSQL.
 
 ### Daftarkan di index
 
@@ -526,6 +497,7 @@ export { AuthService } from "./auth/auth.service";
 export { UserService } from "./user/user.service";
 export { ChildService } from "./child/child.service";
 export { SyncService } from "./sync/sync.service";
+export { PullService } from "./sync/pull.service";
 export { RegionService } from "./region/region.service";
 export { MapService } from "./map/map.service";
 ```
@@ -541,12 +513,28 @@ Validator hanya memeriksa **bentuk dan format** input sebelum masuk ke service. 
 import { z } from "zod/v4"; // ← selalu gunakan "zod/v4"
 
 export const pushChildSchema = z.object({
-  child_id: z.uuid(),
-  change_id: z.uuid(),
-  name: z.string().min(1).max(200),
-  date_of_birth: z.iso.date(),
-  gender: z.enum(["MALE", "FEMALE"]),
-  address: z.string().min(1),
+  child_id: z.uuid({ error: "child_id harus berupa UUID" }),
+  change_id: z.uuid({ error: "change_id harus berupa UUID" }),
+  base_version: z
+    .number({ error: "base_version harus berupa angka" })
+    .int({ error: "base_version harus bilangan bulat" })
+    .min(0, { error: "base_version minimal 0" })
+    .nullish()
+    .transform((v) => v ?? undefined),
+  name: z.string().min(1, { error: "Nama wajib diisi" }).max(255),
+  date_of_birth: z.iso.date({ error: "Format tanggal tidak valid (YYYY-MM-DD)" }),
+  gender: z.enum(["MALE", "FEMALE"], { error: "Gender harus MALE atau FEMALE" }),
+  address: z.string().min(1, { error: "Alamat wajib diisi" }),
+});
+
+// Cursor pull internal: ISO 8601 ber-offset maks mikrodetik + UUID
+export const pullCursorSchema = z.object({
+  updatedAt: z.iso
+    .datetime({ offset: true, error: "Format timestamp cursor tidak valid" })
+    .refine((val) => !/\.\d{7,}/.test(val), {
+      error: "Presisi timestamp cursor maksimal mikrodetik",
+    }),
+  childId: z.uuid({ error: "childId cursor harus berupa UUID" }),
 });
 
 export const pushScreeningSchema = z.object({
@@ -633,32 +621,43 @@ export const GET = role(ADMIN_ROLES, async (req: NextRequest) => {
 
 ### Contoh API Route sync (pengecualian format)
 
-Endpoint sync mengembalikan **hasil per entitas** dengan HTTP `200`, bukan format `apiResponse` biasa. Kontrak lengkap ada di `docs/domain-rules.md` bagian 8.
+Endpoint sync mengembalikan **hasil per entitas** dengan HTTP `200`, bukan format `apiResponse` biasa. Kontrak lengkap ada di `docs/domain-rules.md` bagian 8 dan `docs/api-contratct.md`.
 
 ```typescript
 // src/app/api/v1/sync/push/route.ts
 import { NextRequest, NextResponse } from "next/server";
-import { SyncService } from "@/server/services";
-import { pushSyncSchema } from "@/server/validators";
-import { errorResponse } from "@/lib/api-utils";
-import { role, NAKES_ROLES } from "@/lib/api-middleware";
+import { role, NAKES_ROLES } from "@/src/lib/api-middleware";
+import { errorResponse } from "@/src/lib/api-utils";
+import { pushSyncSchema } from "@/src/server/validators";
+import { SyncService } from "@/src/server/services";
+import type { AuthUser } from "@/src/lib/api-middleware";
 
-export const POST = role(NAKES_ROLES, async (req: NextRequest, _ctx, authUser) => {
+export const POST = role(NAKES_ROLES, async (req: NextRequest, _ctx, authUser: AuthUser) => {
+  let body: unknown;
   try {
-    const parsed = pushSyncSchema.safeParse(await req.json());
-    if (!parsed.success) return errorResponse("Struktur permintaan tidak valid", 400);
-
-    // Profiles first, then screenings; each entity is processed independently
-    const results = await SyncService.push(authUser, parsed.data);
-    return NextResponse.json({ results }, { status: 200 });
-  } catch (err) {
-    console.error("[POST /api/v1/sync/push]", err);
-    return errorResponse("Gangguan pada server", 500);
+    body = await req.json();
+  } catch {
+    return errorResponse("Body permintaan tidak valid", 400);
   }
+
+  const parsed = pushSyncSchema.safeParse(body);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return errorResponse(issue?.message ?? "Struktur permintaan tidak valid", 400);
+  }
+
+  const { children, screenings } = parsed.data;
+  const childResults = await SyncService.processChildren(authUser, children);
+  const screeningResults = await SyncService.processScreenings(authUser, screenings);
+
+  return NextResponse.json(
+    { results: { children: childResults, screenings: screeningResults } },
+    { status: 200 }
+  );
 });
 ```
 
-> Pengecualian `NextResponse.json()` langsung hanya untuk endpoint sync. Rancangan bentuk body (`results` / `data`) mengikuti `docs/api-contract.md`.
+> Pengecualian `NextResponse.json()` langsung hanya untuk endpoint sync. Rancangan bentuk body (`results` / `data`) mengikuti `docs/api-contratct.md`.
 
 ---
 
@@ -1101,17 +1100,9 @@ export const DELETE = role(ADMIN_ROLES, async (req, _ctx, authUser) => { /* … 
 
 Endpoint publik (peta agregat) **tanpa wrapper**, tetapi hanya boleh memanggil service yang mengembalikan data agregat.
 
-### Role Constants (`src/constants/common.ts`)
+### Role & Sync Constants (`src/constants/common.tsx`)
 
-```typescript
-export const ROLES = { ADMIN: "ADMIN", NAKES: "NAKES" } as const;
-
-export const ADMIN_ROLES = [ROLES.ADMIN];
-export const NAKES_ROLES = [ROLES.NAKES];
-export const ALL_ROLES = [ROLES.ADMIN, ROLES.NAKES];
-
-export const RECORD_STATUS = { ACTIVE: "ACTIVE", INACTIVE: "INACTIVE" } as const;
-```
+Konstanta aktual di `src/constants/common.tsx`: `USER_ROLES` (`ADMIN`, `NAKES`), `ACCOUNT_STATUS`, `RECORD_STATUS`, `RECEIPT_STATUS`, `PROCESSING_STATUS`, `REGION_RESOLUTION_STATUS`, `SYNC_ERROR_CODES` (termasuk kode OCC: `VERSION_CONFLICT`, `IDEMPOTENCY_CONFLICT`, `BASE_VERSION_REQUIRED`, `DUPLICATE_CHILD_IN_BATCH`, `FORBIDDEN_REGION`, `CHILD_INACTIVE`, `CHILD_NOT_FOUND`, `VALIDATION_ERROR`, `WORK_REGION_NOT_FOUND`, `MANUAL_REGION_MISMATCH`, `SERVER_ERROR`, `QUEUE_ENQUEUE_FAILED`, `WORKER_PROCESSING_FAILED`). Array `ADMIN_ROLES`, `NAKES_ROLES`, dan `ALL_ROLES` diekspor dari `src/lib/api-middleware.ts`.
 
 ### Sign & Verify JWT
 
@@ -1229,7 +1220,7 @@ Bagian ini khusus untuk agent AI yang bekerja di project ini.
 | `PRD.md`               | Kebutuhan produk, ID persyaratan, kriteria penerimaan                          |
 | `docs/domain-rules.md` | Aturan domain (idempotensi, status, lokasi, worker, privasi, endpoint sync)    |
 | `docs/architecture.md` | Pola kode dan contoh (file ini)                                                |
-| `docs/api-contract.md` | Ringkasan endpoint dan payload                                                 |
+| `docs/api-contratct.md` | Ringkasan endpoint dan payload (ejaan nama file aktual)                         |
 
 > Jika project memakai `CLAUDE.md`, isinya cukup `@AGENTS.md` agar `AGENTS.md` ikut dimuat otomatis.
 

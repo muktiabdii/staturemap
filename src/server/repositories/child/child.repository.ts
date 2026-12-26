@@ -1,6 +1,7 @@
 import { BaseRepository } from "@/src/server/repositories/base.repository";
 import { prisma } from "@/src/lib/prisma";
-import { isUniqueViolation } from "@/src/lib/utils";
+import { isUniqueViolation, parseUniqueViolation } from "@/src/lib/utils";
+import type { UniqueViolationMeta } from "@/src/lib/utils";
 import type { Child, Gender, Prisma } from "@/src/generated/prisma/client";
 import { RECORD_STATUS, SYNC_ERROR_CODES } from "@/src/constants/common";
 
@@ -364,7 +365,12 @@ export class ChildRepository extends BaseRepository<Child> {
     const baseVersion = input.baseVersion ?? null;
 
     // 1. Early idempotency check, always before any version check
-    const early = await this.resolveIdempotency(prisma, input.changeId, input.payloadHash);
+    const early = await this.resolveIdempotency(
+      prisma,
+      input.changeId,
+      input.payloadHash,
+      input.assignedRegionId
+    );
     if (early) return early;
 
     try {
@@ -376,7 +382,12 @@ export class ChildRepository extends BaseRepository<Child> {
 
       // Same change_id inserted concurrently: the loser reports the existing outcome
       if (isChangeIdPkViolation(violation)) {
-        const raced = await this.resolveIdempotency(prisma, input.changeId, input.payloadHash);
+        const raced = await this.resolveIdempotency(
+          prisma,
+          input.changeId,
+          input.payloadHash,
+          input.assignedRegionId
+        );
         if (raced) return raced;
         throw err;
       }
@@ -484,35 +495,40 @@ export class ChildRepository extends BaseRepository<Child> {
 
   /**
    * Returns the already-recorded outcome of a change_id, or null if it was never applied.
-   * Same hash -> ALREADY_RECEIVED (with the stored result version); different hash ->
-   * IDEMPOTENCY_CONFLICT. Rows created before OCC (null result_version) fall back to the
-   * current child version.
+   * Verifies child region ownership before revealing ALREADY_RECEIVED or IDEMPOTENCY_CONFLICT.
+   * Rows created before OCC (null result_version) fall back to the current child version.
    */
   private async resolveIdempotency(
     db: Prisma.TransactionClient,
     changeId: string,
-    payloadHash: string
+    payloadHash: string,
+    assignedRegionId: string
   ): Promise<ApplyChangeResult | null> {
     const operation = await db.profileChangeOperation.findUnique({
       where: { changeId },
-      select: { payloadHash: true, resultVersion: true, childId: true },
+      select: {
+        payloadHash: true,
+        resultVersion: true,
+        child: {
+          select: {
+            assignedRegionId: true,
+            serverVersion: true,
+          },
+        },
+      },
     });
     if (!operation) return null;
+
+    // Authorize against the child owning this change_id before revealing idempotency state
+    if (operation.child.assignedRegionId !== assignedRegionId) {
+      return { status: "REJECTED", errorCode: SYNC_ERROR_CODES.FORBIDDEN_REGION };
+    }
 
     if (operation.payloadHash !== payloadHash) {
       return { status: "CONFLICT", errorCode: SYNC_ERROR_CODES.IDEMPOTENCY_CONFLICT };
     }
 
-    let serverVersion = operation.resultVersion;
-    if (serverVersion === null) {
-      const child = await db.child.findUnique({
-        where: { childId: operation.childId },
-        select: { serverVersion: true },
-      });
-      if (!child) throw new Error("Profile change operation references a missing child");
-      serverVersion = child.serverVersion;
-    }
-
+    const serverVersion = operation.resultVersion ?? operation.child.serverVersion;
     return { status: "ALREADY_RECEIVED", serverVersion };
   }
 
@@ -527,7 +543,12 @@ export class ChildRepository extends BaseRepository<Child> {
     baseVersion: number | null
   ): Promise<ApplyChangeResult> {
     // A concurrent identical retry must stay ALREADY_RECEIVED, not VERSION_CONFLICT
-    const idempotent = await this.resolveIdempotency(db, input.changeId, input.payloadHash);
+    const idempotent = await this.resolveIdempotency(
+      db,
+      input.changeId,
+      input.payloadHash,
+      input.assignedRegionId
+    );
     if (idempotent) return idempotent;
 
     const child = await db.child.findUnique({
@@ -617,25 +638,6 @@ function toServerRecord(row: ChildSnapshotRow): ChildServerRecord {
     server_version: row.serverVersion,
     updated_at: row.updatedAt.toISOString(),
   };
-}
-
-// Prisma reports P2002 metadata as { modelName?, target?: string | string[] }
-type UniqueViolationMeta = {
-  modelName: string | null;
-  targets: string[];
-};
-
-function parseUniqueViolation(err: unknown): UniqueViolationMeta {
-  const meta = (err as { meta?: { modelName?: unknown; target?: unknown } } | null)?.meta;
-  const modelName = typeof meta?.modelName === "string" ? meta.modelName.toLowerCase() : null;
-  const rawTarget = meta?.target;
-  const list = Array.isArray(rawTarget)
-    ? rawTarget
-    : typeof rawTarget === "string"
-      ? [rawTarget]
-      : [];
-  const targets = list.map((t) => String(t).replaceAll('"', "").trim().toLowerCase());
-  return { modelName, targets };
 }
 
 function isChangeIdPkViolation(violation: UniqueViolationMeta): boolean {

@@ -363,44 +363,7 @@ export class SyncService {
     };
     const payloadHash = hashPayload(canonicalPayload);
 
-    // 3. Idempotency check before any DB write
-    const idempotencyRecord = await screeningRepo.findIdempotencyRecord(item.screening_id);
-    if (idempotencyRecord) {
-      const hashMatches = idempotencyRecord.payloadHash === payloadHash;
-
-      // GPS retry path: same hash, previous enqueue failed — attempt re-enqueue
-      if (
-        hashMatches &&
-        idempotencyRecord.processingStatus === "FAILED" &&
-        item.location_source === "GPS"
-      ) {
-        const retryData = await screeningRepo.findGpsForRetry(item.screening_id);
-        if (retryData) {
-          return SyncService.retryEnqueueGps(
-            item.screening_id,
-            retryData.syncLogId,
-            item.location!.latitude,
-            item.location!.longitude
-          );
-        }
-      }
-
-      // Standard duplicate handling
-      const receiptStatus = hashMatches ? "ALREADY_RECEIVED" as const : "CONFLICT" as const;
-      const result = SyncService.screeningResult(
-        item.screening_id,
-        receiptStatus,
-        hashMatches
-          ? (idempotencyRecord.processingStatus as ScreeningItemResult["processing_status"])
-          : "NOT_REQUIRED",
-        null,
-        null
-      );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
-      return result;
-    }
-
-    // 4. Work region guard (required for both GPS and MANUAL to authorize child access)
+    // 3. Guard work region before any idempotency lookup (required to authorize access)
     if (!workRegion) {
       const result = SyncService.screeningResult(
         item.screening_id,
@@ -413,73 +376,122 @@ export class SyncService {
       return result;
     }
 
-    // 5. Independent child validation: existence -> region -> ACTIVE status
-    //    Checking region before status prevents leaking status of children in other regions.
-    const child = await childRepo.findChildForValidation(item.child_id);
-    if (!child) {
-      const result = SyncService.screeningResult(
-        item.screening_id,
-        RECEIPT_STATUS.REJECTED,
-        PROCESSING_STATUS.NOT_REQUIRED,
-        SYNC_ERROR_CODES.CHILD_NOT_FOUND,
-        "Child tidak ditemukan"
-      );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
-      return result;
-    }
-    if (child.assignedRegionId !== workRegion.id) {
-      const result = SyncService.screeningResult(
-        item.screening_id,
-        RECEIPT_STATUS.REJECTED,
-        PROCESSING_STATUS.NOT_REQUIRED,
-        SYNC_ERROR_CODES.FORBIDDEN_REGION,
-        "Profil anak berada di luar wilayah kerja Nakes"
-      );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
-      return result;
-    }
-    if (child.recordStatus === RECORD_STATUS.INACTIVE) {
-      const result = SyncService.screeningResult(
-        item.screening_id,
-        RECEIPT_STATUS.REJECTED,
-        PROCESSING_STATUS.NOT_REQUIRED,
-        SYNC_ERROR_CODES.CHILD_INACTIVE,
-        "Child tidak aktif"
-      );
-      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
-      return result;
-    }
+    // 4-8. Per-item error boundary so a transient failure never aborts the whole batch
+    try {
+      // 4. Idempotency check with region authorization against the owning child
+      const idempotencyRecord = await screeningRepo.findIdempotencyRecord(item.screening_id);
+      if (idempotencyRecord) {
+        if (idempotencyRecord.assignedRegionId !== workRegion.id) {
+          const result = SyncService.screeningResult(
+            item.screening_id,
+            RECEIPT_STATUS.REJECTED,
+            PROCESSING_STATUS.NOT_REQUIRED,
+            SYNC_ERROR_CODES.FORBIDDEN_REGION,
+            "Profil anak berada di luar wilayah kerja Nakes"
+          );
+          await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
+          return result;
+        }
 
-    // 6. MANUAL: validate region
-    let manualRegionId: string | undefined;
-    if (item.location_source === "MANUAL") {
-      const region = await regionRepo.findByCode(item.manual_region_code!);
-      if (!region || region.regionLevel !== "VILLAGE" || region.regionCode !== workRegion.regionCode) {
+        const hashMatches = idempotencyRecord.payloadHash === payloadHash;
+
+        // GPS retry path: same hash, authorized owner, previous enqueue failed
+        if (
+          hashMatches &&
+          idempotencyRecord.processingStatus === "FAILED" &&
+          item.location_source === "GPS"
+        ) {
+          const retryData = await screeningRepo.findGpsForRetry(item.screening_id, workRegion.id);
+          if (retryData) {
+            return SyncService.retryEnqueueGps(
+              item.screening_id,
+              retryData.syncLogId,
+              item.location!.latitude,
+              item.location!.longitude
+            );
+          }
+        }
+
+        // Standard duplicate handling
+        const receiptStatus = hashMatches ? "ALREADY_RECEIVED" as const : "CONFLICT" as const;
         const result = SyncService.screeningResult(
           item.screening_id,
-          RECEIPT_STATUS.REJECTED,
-          PROCESSING_STATUS.NOT_REQUIRED,
-          SYNC_ERROR_CODES.MANUAL_REGION_MISMATCH,
-          !region
-            ? "Kode wilayah manual tidak ditemukan"
-            : region.regionLevel !== "VILLAGE"
-              ? "Wilayah manual harus berlevel VILLAGE"
-              : "Wilayah manual tidak sesuai wilayah kerja Nakes"
+          receiptStatus,
+          hashMatches
+            ? (idempotencyRecord.processingStatus as ScreeningItemResult["processing_status"])
+            : "NOT_REQUIRED",
+          null,
+          null
         );
         await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
         return result;
       }
 
-      manualRegionId = region.id;
-    }
+      // 5. Independent child validation: existence -> region -> ACTIVE status
+      //    Checking region before status prevents leaking status of children in other regions.
+      const child = await childRepo.findChildForValidation(item.child_id);
+      if (!child) {
+        const result = SyncService.screeningResult(
+          item.screening_id,
+          RECEIPT_STATUS.REJECTED,
+          PROCESSING_STATUS.NOT_REQUIRED,
+          SYNC_ERROR_CODES.CHILD_NOT_FOUND,
+          "Child tidak ditemukan"
+        );
+        await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
+        return result;
+      }
+      if (child.assignedRegionId !== workRegion.id) {
+        const result = SyncService.screeningResult(
+          item.screening_id,
+          RECEIPT_STATUS.REJECTED,
+          PROCESSING_STATUS.NOT_REQUIRED,
+          SYNC_ERROR_CODES.FORBIDDEN_REGION,
+          "Profil anak berada di luar wilayah kerja Nakes"
+        );
+        await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
+        return result;
+      }
+      if (child.recordStatus === RECORD_STATUS.INACTIVE) {
+        const result = SyncService.screeningResult(
+          item.screening_id,
+          RECEIPT_STATUS.REJECTED,
+          PROCESSING_STATUS.NOT_REQUIRED,
+          SYNC_ERROR_CODES.CHILD_INACTIVE,
+          "Child tidak aktif"
+        );
+        await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
+        return result;
+      }
 
-    // 7. Insert screening + SyncLog atomically
-    const syncLogId = crypto.randomUUID();
-    const initialProcessingStatus: "NOT_REQUIRED" | "PENDING" =
-      item.location_source === "GPS" ? "PENDING" : "NOT_REQUIRED";
+      // 6. MANUAL: validate region
+      let manualRegionId: string | undefined;
+      if (item.location_source === "MANUAL") {
+        const region = await regionRepo.findByCode(item.manual_region_code!);
+        if (!region || region.regionLevel !== "VILLAGE" || region.regionCode !== workRegion.regionCode) {
+          const result = SyncService.screeningResult(
+            item.screening_id,
+            RECEIPT_STATUS.REJECTED,
+            PROCESSING_STATUS.NOT_REQUIRED,
+            SYNC_ERROR_CODES.MANUAL_REGION_MISMATCH,
+            !region
+              ? "Kode wilayah manual tidak ditemukan"
+              : region.regionLevel !== "VILLAGE"
+                ? "Wilayah manual harus berlevel VILLAGE"
+                : "Wilayah manual tidak sesuai wilayah kerja Nakes"
+          );
+          await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
+          return result;
+        }
 
-    let insertResult;
-    try {
+        manualRegionId = region.id;
+      }
+
+      // 7. Insert screening + SyncLog atomically
+      const syncLogId = crypto.randomUUID();
+      const initialProcessingStatus: "NOT_REQUIRED" | "PENDING" =
+        item.location_source === "GPS" ? "PENDING" : "NOT_REQUIRED";
+
       const insertInput = item.location_source === "MANUAL"
         ? {
             screeningId: item.screening_id,
@@ -508,62 +520,74 @@ export class SyncService {
             longitude: item.location!.longitude,
           };
 
-      insertResult = await screeningRepo.insertScreening(insertInput, {
+      const insertResult = await screeningRepo.insertScreening(insertInput, {
         syncLogId,
         submittedByUserId: authUser.id,
         payloadHash,
         processingStatus: initialProcessingStatus,
+        authorizedRegionId: workRegion.id,
       });
+
+      // Handle race-condition outcomes from insertScreening
+      if (insertResult.status === "FORBIDDEN_REGION") {
+        const result = SyncService.screeningResult(
+          item.screening_id,
+          RECEIPT_STATUS.REJECTED,
+          PROCESSING_STATUS.NOT_REQUIRED,
+          SYNC_ERROR_CODES.FORBIDDEN_REGION,
+          "Profil anak berada di luar wilayah kerja Nakes"
+        );
+        await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
+        return result;
+      }
+      if (insertResult.status === "ALREADY_RECEIVED") {
+        return SyncService.screeningResult(
+          item.screening_id,
+          "ALREADY_RECEIVED",
+          insertResult.processingStatus as ScreeningItemResult["processing_status"],
+          null,
+          null
+        );
+      }
+      if (insertResult.status === "CONFLICT") {
+        return SyncService.screeningResult(
+          item.screening_id,
+          "CONFLICT",
+          "NOT_REQUIRED",
+          null,
+          null
+        );
+      }
+
+      // 8. GPS: enqueue after commit — SyncLog already written atomically above
+      if (item.location_source === "GPS") {
+        return SyncService.enqueueGps(
+          item.screening_id,
+          syncLogId,
+          item.location!.latitude,
+          item.location!.longitude
+        );
+      }
+
+      // MANUAL: fully resolved, no enqueue needed
+      return SyncService.screeningResult(
+        item.screening_id,
+        "ACCEPTED",
+        "NOT_REQUIRED",
+        null,
+        null
+      );
     } catch {
       const result = SyncService.screeningResult(
         item.screening_id,
         RECEIPT_STATUS.REJECTED,
         PROCESSING_STATUS.NOT_REQUIRED,
         SYNC_ERROR_CODES.SERVER_ERROR,
-        "Terjadi kesalahan saat menyimpan screening"
+        "Terjadi kesalahan saat memproses screening"
       );
       await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
       return result;
     }
-
-    // Handle race-condition duplicate from insertScreening
-    if (insertResult.status === "ALREADY_RECEIVED") {
-      return SyncService.screeningResult(
-        item.screening_id,
-        "ALREADY_RECEIVED",
-        insertResult.processingStatus as ScreeningItemResult["processing_status"],
-        null,
-        null
-      );
-    }
-    if (insertResult.status === "CONFLICT") {
-      return SyncService.screeningResult(
-        item.screening_id,
-        "CONFLICT",
-        "NOT_REQUIRED",
-        null,
-        null
-      );
-    }
-
-    // 8. GPS: enqueue after commit — SyncLog already written atomically above
-    if (item.location_source === "GPS") {
-      return SyncService.enqueueGps(
-        item.screening_id,
-        syncLogId,
-        item.location!.latitude,
-        item.location!.longitude
-      );
-    }
-
-    // MANUAL: fully resolved, no enqueue needed
-    return SyncService.screeningResult(
-      item.screening_id,
-      "ACCEPTED",
-      "NOT_REQUIRED",
-      null,
-      null
-    );
   }
 
   // ─── GPS enqueue ─────────────────────────────────────────────────────────
@@ -708,6 +732,14 @@ export class SyncService {
     result: ChildItemResult,
     payloadHash: string | null
   ): Promise<void> {
+    // Only link childId FK when the row is guaranteed to exist for result.entity_id.
+    // IDEMPOTENCY_CONFLICT may reference a non-existent or different child_id.
+    const canLinkChild =
+      result.receipt_status === RECEIPT_STATUS.ACCEPTED ||
+      result.receipt_status === RECEIPT_STATUS.ALREADY_RECEIVED ||
+      (result.receipt_status === RECEIPT_STATUS.CONFLICT &&
+        result.error_code === SYNC_ERROR_CODES.VERSION_CONFLICT);
+
     try {
       await syncLogRepo.createLog({
         syncLogId: crypto.randomUUID(),
@@ -716,16 +748,20 @@ export class SyncService {
         requestEntityId: result.entity_id || result.change_id,
         changeId: result.change_id || null,
         payloadHash,
-        // Only set childId when the child row exists in DB — REJECTED means the
-        // upsert never committed, so the FK would fail.
-        childId: result.receipt_status !== "REJECTED" ? (result.entity_id || null) : null,
+        childId: canLinkChild ? (result.entity_id || null) : null,
         receiptStatus: result.receipt_status,
         processingStatus: result.processing_status,
         errorCode: result.error_code,
         errorMessage: result.error_message,
       });
-    } catch {
-      // SyncLog write failure must not alter the already-applied child change
+    } catch (err) {
+      // Technical metadata only — never log payload, child PII, or server_record
+      console.error("[SyncService.writeChildLog]", {
+        entityType: "CHILD",
+        receiptStatus: result.receipt_status,
+        errorCode: result.error_code,
+        errorName: err instanceof Error ? err.name : "UnknownError",
+      });
     }
   }
 
