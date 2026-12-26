@@ -7,8 +7,8 @@ import type { AuthUser } from "@/src/lib/api-middleware";
 
 // POST /api/v1/sync/push
 // Accepts a batch of child profile changes and screenings from a Nakes device.
-// Children are processed first; screenings whose child was rejected in this
-// batch are rejected immediately without further DB access.
+// Children are processed first, then screenings are validated independently
+// against current database state (existence, region, and ACTIVE status).
 export const POST = role(NAKES_ROLES, async (req: NextRequest, _ctx, authUser: AuthUser) => {
   let body: unknown;
   try {
@@ -28,21 +28,8 @@ export const POST = role(NAKES_ROLES, async (req: NextRequest, _ctx, authUser: A
   // 1. Process children first
   const childResults = await SyncService.processChildren(authUser, children);
 
-  // 2. Build the set of child_ids that were rejected in this batch so that
-  //    screenings referencing them can be rejected without hitting the DB.
-  //    Only include non-empty entity_ids (shape failures produce "").
-  const rejectedChildIds = new Set<string>(
-    childResults
-      .filter((r) => r.receipt_status === "REJECTED" && r.entity_id !== "")
-      .map((r) => r.entity_id)
-  );
-
-  // 3. Process screenings
-  const screeningResults = await SyncService.processScreenings(
-    authUser,
-    screenings,
-    rejectedChildIds
-  );
+  // 2. Process screenings independently of child push results
+  const screeningResults = await SyncService.processScreenings(authUser, screenings);
 
   return NextResponse.json(
     {

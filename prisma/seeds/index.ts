@@ -162,6 +162,7 @@ async function main() {
         createdByUserId: user.userId,
         updatedByUserId: user.userId,
         recordStatus: "ACTIVE",
+        serverVersion: { increment: 1 },
       },
       create: {
         childId: seedChild.childId,
@@ -173,6 +174,7 @@ async function main() {
         createdByUserId: user.userId,
         updatedByUserId: user.userId,
         recordStatus: "ACTIVE",
+        serverVersion: 1,
       },
     });
 

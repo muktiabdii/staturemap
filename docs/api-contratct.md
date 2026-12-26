@@ -115,7 +115,7 @@ Mengirim profil anak dan skrining yang belum tersinkronisasi.
 
 **Batas per permintaan:** maks 50 profil dan 100 skrining. Lebih dari itu → `400`; aplikasi memecah menjadi beberapa permintaan.
 
-**Urutan pemrosesan:** semua profil lebih dulu, lalu skrining. Setiap entitas diproses **independen**. Jika profil induk `REJECTED`, skrining yang merujuknya ikut `REJECTED`.
+**Urutan pemrosesan:** semua profil lebih dulu, lalu skrining. Setiap entitas diproses **independen**. Skrining divalidasi mandiri berdasarkan keadaan profil di server (ada, di wilayah kerja Nakes, `ACTIVE`); hasil push profil dalam batch yang sama (termasuk `VERSION_CONFLICT`, `BASE_VERSION_REQUIRED`, atau penolakan lain) tidak otomatis menolak skrining.
 
 Request:
 
@@ -125,6 +125,7 @@ Request:
     {
       "child_id": "9a1f…",
       "change_id": "b7d2…",
+      "base_version": 0,
       "name": "Budi",
       "date_of_birth": "2024-03-15",
       "gender": "MALE",
@@ -163,6 +164,7 @@ Aturan field:
 | Entitas | Field | Aturan |
 | --- | --- | --- |
 | children | `child_id`, `change_id` | UUID dari aplikasi. `change_id` baru untuk **setiap** operasi perubahan |
+| children | `base_version` | Integer `>= 0`: versi server terakhir yang diketahui perangkat. `0` = membuat profil baru; `> 0` = memperbarui profil existing dan harus sama dengan `server_version` di server. Kosong hanya diterima sebagai create klien lama jika `child_id` belum ada (lihat "Pengecualian kompatibilitas"). Negatif/non-integer → `VALIDATION_ERROR`. Tidak ikut `payload_hash` |
 | children | `name`, `address` | wajib, string |
 | children | `date_of_birth` | `YYYY-MM-DD` |
 | screenings | `age_months` | integer 0–60 |
@@ -184,7 +186,9 @@ Respons `200`:
         "receipt_status": "ACCEPTED",
         "processing_status": "NOT_REQUIRED",
         "error_code": null,
-        "error_message": null
+        "error_message": null,
+        "server_version": 1,
+        "server_record": null
       }
     ],
     "screenings": [
@@ -208,19 +212,32 @@ Respons `200`:
 ```
 
 - Urutan hasil sama dengan urutan item pada request. `entity_id` bisa `null` jika item tidak punya ID yang valid (hasil `REJECTED` dengan `VALIDATION_FAILED`).
-- `change_id` hanya ada pada hasil `children`.
+- `change_id`, `server_version`, dan `server_record` hanya ada pada hasil `children`. Ketiganya selalu hadir pada hasil profil; nilai `null` berarti tidak berlaku.
+- `server_version`: `ACCEPTED` → versi baru profil; `ALREADY_RECEIVED` → versi hasil operasi yang dulu diterapkan; `VERSION_CONFLICT`, `BASE_VERSION_REQUIRED`, dan `CHILD_INACTIVE` → versi server saat ini; selain itu `null`. Setelah `ACCEPTED`, aplikasi memakai nilai ini sebagai `base_version` edit berikutnya.
+- `server_record`: snapshot profil terbaru di server, **wajib** pada `VERSION_CONFLICT` dan `BASE_VERSION_REQUIRED`, juga disertakan pada `CHILD_INACTIVE` sebagai informasi. Bentuknya sama dengan item `sync/pull`: `child_id`, `name`, `date_of_birth`, `gender`, `address`, `record_status`, `server_version`, `updated_at`. Tidak pernah ada untuk `FORBIDDEN_REGION` atau `IDEMPOTENCY_CONFLICT`, dan tidak disimpan di `sync_logs`.
 - `ACCEPTED` bukan berarti pemrosesan selesai. Aplikasi memakai `receipt_status` untuk status lokal dan **tidak** mengubah arti `SYNCED` berdasarkan `processing_status`.
 
-Pemetaan hasil ke status lokal aplikasi:
+Pemetaan hasil profil ke status lokal aplikasi. Aplikasi memeriksa `error_code` **lebih dulu**, baru `receipt_status`:
 
-| `receipt_status` | Status lokal Room |
-| --- | --- |
-| `ACCEPTED` | `SYNCED` |
-| `ALREADY_RECEIVED` | `SYNCED` |
-| `REJECTED` | `FAILED` |
-| `CONFLICT` | `FAILED` |
+| `receipt_status` | `error_code` | Status lokal Room | `server_record` |
+| --- | --- | --- | --- |
+| `ACCEPTED` | — | `SYNCED` | — |
+| `ALREADY_RECEIVED` | — | `SYNCED` | — |
+| `CONFLICT` | `VERSION_CONFLICT` | `CONFLICT` | wajib |
+| `REJECTED` | `BASE_VERSION_REQUIRED` | `CONFLICT` | wajib |
+| `CONFLICT` | `IDEMPOTENCY_CONFLICT` | `FAILED` | — |
+| `REJECTED` | `CHILD_INACTIVE` | `FAILED` | ada (informasi) |
+| `REJECTED` | `FORBIDDEN_REGION`, `CHILD_NOT_FOUND`, `DUPLICATE_CHILD_IN_BATCH`, `VALIDATION_ERROR`, `WORK_REGION_NOT_FOUND`, dan error lain | `FAILED` | — |
+| `REJECTED` | `SERVER_ERROR` | dicoba ulang, lihat di bawah | — |
 
-Aturan penentuan hasil: `docs/domain-rules.md` bagian 1–3 dan 5.
+Aturan evaluasi aplikasi, berurutan: (1) `error_code` ∈ {`VERSION_CONFLICT`, `BASE_VERSION_REQUIRED`} → `CONFLICT`; (2) `receipt_status` ∈ {`ACCEPTED`, `ALREADY_RECEIVED`} → `SYNCED`; (3) selain itu → `FAILED`, kecuali `SERVER_ERROR`.
+
+- `CONFLICT` lokal: profil lokal tidak ditimpa; `server_record` disimpan di `pending_server_changes` untuk diselesaikan pengguna. Tidak ada automatic merge. Status `CONFLICT` merupakan status lokal baru di aplikasi.
+- `SERVER_ERROR` dianggap sementara. Aplikasi mengulang pengiriman dengan jeda bertahap, maksimal 5 kali (sama dengan kebijakan `5xx`). Setelah percobaan habis aplikasi menetapkan error lokal `RETRY_EXHAUSTED` dan status `FAILED`. `RETRY_EXHAUSTED` dibuat oleh aplikasi dan **tidak pernah** dikirim backend.
+- Aplikasi versi lama yang memetakan hanya dengan `receipt_status` (`REJECTED`/`CONFLICT` → `FAILED`) tetap aman: data server tidak tertimpa.
+- Status profil dan status skrining terpisah. Hasil profil hanya ditentukan oleh item profil itu sendiri. Kegagalan skrining, termasuk `QUEUE_ENQUEUE_FAILED` (`receipt_status = ACCEPTED`, `processing_status = FAILED`), tidak mengubah profil yang sudah `ACCEPTED`/`SYNCED`, dan tidak membuat skrining itu sendiri `FAILED` di sisi penerimaan.
+
+Aturan penentuan hasil: `docs/domain-rules.md` bagian 1, 1A, 2, 3, dan 5. Pemetaan status skrining tetap berbasis `receipt_status`: `ACCEPTED`/`ALREADY_RECEIVED` → `SYNCED`, `REJECTED`/`CONFLICT` → `FAILED`.
 
 Untuk profil, aplikasi mencocokkan `change_id` pada hasil dengan `pending_change_id` lokal sebelum memproses `receipt_status`; jika berbeda (profil sudah diedit lagi), hasil diabaikan.
 
@@ -236,16 +253,74 @@ Contoh hasil penolakan:
 }
 ```
 
+Contoh `VERSION_CONFLICT` (versi tidak cocok; `server_record` wajib ada):
+
+```json
+{
+  "entity_id": "9a1f…",
+  "change_id": "e1c3…",
+  "receipt_status": "CONFLICT",
+  "processing_status": "NOT_REQUIRED",
+  "error_code": "VERSION_CONFLICT",
+  "error_message": "Versi profil di server berbeda dari base_version",
+  "server_version": 4,
+  "server_record": {
+    "child_id": "9a1f…",
+    "name": "Budi",
+    "date_of_birth": "2024-03-15",
+    "gender": "MALE",
+    "address": "Jl. Melati No. 3",
+    "record_status": "ACTIVE",
+    "server_version": 4,
+    "updated_at": "2026-11-12T03:10:00Z"
+  }
+}
+```
+
+Contoh `BASE_VERSION_REQUIRED` (update profil existing tanpa `base_version`; `server_record` wajib ada):
+
+```json
+{
+  "entity_id": "9a1f…",
+  "change_id": "e1c4…",
+  "receipt_status": "REJECTED",
+  "processing_status": "NOT_REQUIRED",
+  "error_code": "BASE_VERSION_REQUIRED",
+  "error_message": "base_version wajib untuk memperbarui profil yang sudah ada",
+  "server_version": 4,
+  "server_record": { "child_id": "9a1f…", "name": "Budi", "date_of_birth": "2024-03-15", "gender": "MALE", "address": "Jl. Melati No. 3", "record_status": "ACTIVE", "server_version": 4, "updated_at": "2026-11-12T03:10:00Z" }
+}
+```
+
+#### Optimistic Concurrency Control (OCC) profil
+
+- `server_version` adalah integer yang dikelola backend: profil baru `1`; setiap perubahan berhasil (push Nakes, Admin PATCH, Admin deactivate) menaikkannya `1`. Update push diterapkan hanya jika `base_version` sama dengan `server_version`; jika tidak, update **ditolak** dan data server tidak berubah. Tidak ada automatic merge.
+- `base_version = 0` untuk membuat profil baru; `base_version > 0` untuk update. `base_version = 0` pada `child_id` yang sudah ada menghasilkan `VERSION_CONFLICT`.
+- `change_id` tetap menjadi kunci idempotensi dan diperiksa lebih dulu: `change_id` sama + payload sama → `ALREADY_RECEIVED` (walaupun `base_version` sudah usang); `change_id` sama + payload beda → `IDEMPOTENCY_CONFLICT`. Dua penyebab ini berbeda dengan `VERSION_CONFLICT` (`child_id` yang sama, profil sudah berubah di server).
+- Hasil `CONFLICT`/`REJECTED` tidak dicatat sebagai operasi yang diterapkan, sehingga aplikasi dapat mengirim ulang (dengan `change_id` baru) setelah konflik diselesaikan.
+- Nakes tidak boleh mengedit profil `INACTIVE` (`CHILD_INACTIVE`) dan hanya boleh memperbarui profil di wilayah kerjanya (`FORBIDDEN_REGION`, tanpa snapshot).
+- Jika `child_id` yang sama muncul lebih dari sekali dalam `children`, **seluruh** kemunculannya ditolak dengan `DUPLICATE_CHILD_IN_BATCH`.
+
+#### Pengecualian kompatibilitas klien lama
+
+Aplikasi versi baru selalu mengirim `base_version = 0` untuk create. Agar aplikasi versi lama (yang belum mengirim `base_version`) tetap dapat membuat profil baru, `base_version` **kosong** diterima **hanya jika `child_id` belum ada** dan diperlakukan sebagai create. Jika `child_id` sudah ada, `base_version` kosong **tidak pernah** menjadi update: hasilnya `REJECTED` / `BASE_VERSION_REQUIRED` beserta `server_record`. Dengan demikian klien tanpa `base_version` tidak dapat melakukan blind update. Pengecualian ini bersifat sementara; batas penghapusannya ditentukan bersama sisi mobile (lihat "Hal yang Masih Terbuka").
+
 #### Kode error entitas
 
 | `error_code` | Status | Keterangan |
 | --- | --- | --- |
-| `CHILD_INACTIVE` | `REJECTED` | Profil `INACTIVE` saat skrining diterima |
-| `CHILD_NOT_FOUND` | `REJECTED` | Profil induk skrining tidak ada, atau profil induk ditolak dalam batch yang sama |
+| `CHILD_INACTIVE` | `REJECTED` | Skrining baru atau edit profil oleh Nakes ditolak karena profil `INACTIVE` (hasil edit profil menyertakan `server_record`) |
+| `FORBIDDEN_REGION` | `REJECTED` | Profil berada di luar wilayah kerja Nakes (update profil maupun skrining). Tanpa `server_record` |
+| `VERSION_CONFLICT` | `CONFLICT` | `base_version` tidak sama dengan `server_version` (termasuk `0` pada profil existing). Menyertakan `server_record`. Android: `CONFLICT` |
+| `BASE_VERSION_REQUIRED` | `REJECTED` | `base_version` kosong pada profil yang sudah ada. Menyertakan `server_record`. Android: `CONFLICT` |
+| `IDEMPOTENCY_CONFLICT` | `CONFLICT` | `change_id` sama dengan payload berbeda. Android: `FAILED` |
+| `DUPLICATE_CHILD_IN_BATCH` | `REJECTED` | `child_id` yang sama muncul lebih dari sekali dalam `children`; seluruh kemunculan ditolak |
+| `CHILD_NOT_FOUND` | `REJECTED` | Profil induk skrining tidak ada di server, atau update profil dengan `base_version > 0` untuk `child_id` yang tidak ada |
 | `WORK_REGION_NOT_FOUND` | `REJECTED` | Wilayah kerja Nakes tidak ditemukan di DB |
 | `MANUAL_REGION_MISMATCH` | `REJECTED` | Kode wilayah manual tidak ada, bukan level `VILLAGE`, atau bukan wilayah kerja Nakes |
 | `VALIDATION_ERROR` | `REJECTED` | Bentuk/nilai field tidak valid (gagal validasi Zod) |
-| `SERVER_ERROR` | `REJECTED` | Gagal menyimpan data karena kesalahan server |
+| `SERVER_ERROR` | `REJECTED` | Gagal menyimpan data karena kesalahan server. Sementara: Android mengulang maksimal 5 kali |
+| `RETRY_EXHAUSTED` | (hanya di aplikasi) | Dibuat aplikasi setelah 5 percobaan `SERVER_ERROR`/`5xx` gagal; status lokal `FAILED`. Tidak pernah dikirim backend |
 | `QUEUE_ENQUEUE_FAILED` | `ACCEPTED` + `processing_status=FAILED` | Gagal memasukkan job resolusi wilayah ke antrean Redis |
 | `WORKER_PROCESSING_FAILED` | (pada sync log) | Worker gagal memproses job resolusi wilayah |
 | `REGION_UNRESOLVED` | (pada sync log, `processing_status=COMPLETED`) | Titik GPS tidak jatuh di dalam batas wilayah manapun |
@@ -288,6 +363,7 @@ Respons `200`:
       "gender": "MALE",
       "address": "Jl. Melati No. 3",
       "record_status": "ACTIVE",
+      "server_version": 3,
       "updated_at": "2026-11-12T03:10:00Z"
     }
   ],
@@ -299,7 +375,9 @@ Respons `200`:
 - Mencakup profil baru, profil yang diperbarui, dan perubahan `record_status` (termasuk menjadi `INACTIVE`).
 - Hanya profil di wilayah kerja Nakes yang terautentikasi.
 - Aplikasi menyimpan `next_cursor` ke `sync_state` **setelah** seluruh data halaman berhasil diterapkan ke Room.
-- Perilaku sisi aplikasi: profil lokal berstatus `PENDING`/`SYNCING`/`FAILED` tidak ditimpa; versi server disimpan di `pending_server_changes`.
+- Setiap item membawa `server_version`. Setiap kenaikan versi ikut memperbarui `updated_at`, sehingga cursor `(updated_at, child_id)` tetap valid. Profil hasil push perangkat sendiri akan muncul lagi dengan versi yang sama; aplikasi membandingkan versi untuk mengabaikannya.
+- Perilaku sisi aplikasi: profil lokal berstatus `PENDING`/`SYNCING`/`FAILED`/`CONFLICT` tidak ditimpa; versi server disimpan di `pending_server_changes`.
+- Setelah backend OCC dirilis, aplikasi baru melakukan pull penuh satu kali (reset cursor) agar profil lama memperoleh `server_version`.
 - Profil `INACTIVE` tetap ditarik agar riwayat dapat ditinjau; riwayat skrining lokal tidak dihapus.
 
 ---
@@ -470,7 +548,7 @@ Respons `200`:
 | `GET /api/v1/admin/children` | Daftar profil (paginated, filter wilayah/status/search) |
 | `GET /api/v1/admin/children/:id` | Detail profil |
 | `PATCH /api/v1/admin/children/:id` | Perbarui informasi profil |
-| `PATCH /api/v1/admin/children/:id/deactivate` | Nonaktifkan profil |
+| `POST /api/v1/admin/children/:id/deactivate` | Nonaktifkan profil |
 
 `GET /admin/children` — query: `page` (default 1), `limit` (default 10, max 100), `sort` (prefix `-` untuk DESC, default `-updated_at`), `search`, `region_code`, `record_status` (`ACTIVE`/`INACTIVE`).
 
@@ -484,6 +562,7 @@ Respons `200` (paginated format standar). Item data:
   "gender": "MALE",
   "address": "Jl. Melati No. 3",
   "recordStatus": "ACTIVE",
+  "serverVersion": 4,
   "assignedRegion": {
     "id": "uuid…",
     "regionCode": "35.07.13.2001",
@@ -495,9 +574,9 @@ Respons `200` (paginated format standar). Item data:
 }
 ```
 
-- `PATCH` mengubah `name`, `date_of_birth`, `gender`, `address`. Tidak mengubah `assignedRegionId` awal.
-- `PATCH …/deactivate` tidak memerlukan body. Profil nonaktif tidak bisa dipakai untuk skrining baru; riwayat dipertahankan. Idempotent.
-- Perubahan Admin memperbarui `updated_at` sehingga muncul pada `sync/pull` perangkat Nakes.
+- `PATCH` mengubah `name`, `date_of_birth`, `gender`, `address`. Tidak mengubah `assignedRegionId` awal. Setiap `PATCH` yang berhasil menaikkan `serverVersion` 1 (atomik). Admin tidak membawa `base_version`.
+- `POST …/deactivate` tidak memerlukan body. Profil nonaktif tidak bisa dipakai untuk skrining baru maupun diedit Nakes; riwayat dipertahankan. Idempotent: deactivate yang berhasil menaikkan `serverVersion` 1 (atomik), pada profil yang sudah `INACTIVE` tidak menaikkan versi.
+- Perubahan Admin memperbarui `updated_at` dan menaikkan `server_version` sehingga muncul pada `sync/pull` perangkat Nakes dan membuat push basi menjadi `VERSION_CONFLICT`.
 
 ### Log Sinkronisasi (WEB-07) — [Usulan]
 
@@ -532,5 +611,6 @@ Log tidak berisi salinan payload maupun data pribadi anak.
 - Pelayanan batas wilayah (GeoJSON) lewat API atau berkas statis.
 - Bentuk rinci `GET /admin/dashboard/summary`.
 - Daftar `error_code` [Usulan] perlu dikunci bersama sisi mobile sebelum implementasi sync dimulai.
+- Batas waktu/versi minimum aplikasi untuk menghapus pengecualian kompatibilitas `base_version` kosong pada create.
 
 Jika ada yang berubah, perbarui dokumen ini dan `docs/domain-rules.md` secara bersamaan.

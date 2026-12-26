@@ -1,4 +1,5 @@
 import { ChildRepository, RegionRepository } from "@/src/server/repositories";
+import { pullCursorSchema } from "@/src/server/validators";
 import type { AuthUser } from "@/src/lib/api-middleware";
 import type { ChildPullItem, PullCursor } from "@/src/server/repositories/child/child.repository";
 
@@ -43,17 +44,20 @@ export class PullService {
     const rows = await childRepo.findForPull(region.id, cursor, PULL_LIMIT + 1);
 
     const hasMore = rows.length > PULL_LIMIT;
-    const page = hasMore ? rows.slice(0, PULL_LIMIT) : rows;
+    const pageRows = hasMore ? rows.slice(0, PULL_LIMIT) : rows;
 
-    // Build the next cursor from the last item in the returned page
-    const lastItem = page[page.length - 1];
+    // Build the next cursor using PostgreSQL's full microsecond timestamp, not JS Date
+    const lastRow = pageRows[pageRows.length - 1];
     const nextCursor =
-      hasMore && lastItem
-        ? PullService.encodeCursor({ updatedAt: lastItem.updated_at, childId: lastItem.child_id })
+      hasMore && lastRow
+        ? PullService.encodeCursor({
+            updatedAt: lastRow.cursorUpdatedAt,
+            childId: lastRow.item.child_id,
+          })
         : null;
 
     return {
-      data: page,
+      data: pageRows.map((row) => row.item),
       next_cursor: nextCursor,
       has_more: hasMore,
     };
@@ -82,20 +86,9 @@ export class PullService {
     if (!raw) return null;
     try {
       const json = Buffer.from(raw, "base64url").toString("utf8");
-      const parsed = JSON.parse(json) as unknown;
-      if (
-        typeof parsed !== "object" ||
-        parsed === null ||
-        typeof (parsed as Record<string, unknown>).updatedAt !== "string" ||
-        typeof (parsed as Record<string, unknown>).childId !== "string"
-      ) {
-        return null;
-      }
-      const { updatedAt, childId } = parsed as PullCursor;
-      
-      // Validate that updatedAt parses to a real date to prevent bad SQL params
-      if (isNaN(new Date(updatedAt).getTime())) return null;
-      return { updatedAt, childId };
+      const parsed = pullCursorSchema.safeParse(JSON.parse(json));
+      if (!parsed.success) return null;
+      return parsed.data;
     } catch {
       return null;
     }

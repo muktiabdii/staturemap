@@ -8,6 +8,14 @@ import {
 import { hashPayload } from "@/src/lib/utils";
 import { pushChildSchema, pushScreeningSchema } from "@/src/server/validators";
 import { regionResolutionQueue, REGION_RESOLUTION_JOB_OPTIONS } from "@/src/server/queues/region-resolution.queue";
+import type { ApplyChangeResult, ChildServerRecord } from "@/src/server/repositories";
+import type { PushChildInput } from "@/src/server/validators";
+import {
+  PROCESSING_STATUS,
+  RECEIPT_STATUS,
+  RECORD_STATUS,
+  SYNC_ERROR_CODES,
+} from "@/src/constants/common";
 import type { AuthUser } from "@/src/lib/api-middleware";
 import type { Gender } from "@/src/generated/prisma/client";
 
@@ -25,6 +33,8 @@ export type ChildItemResult = {
   processing_status: "NOT_REQUIRED";
   error_code: string | null;
   error_message: string | null;
+  server_version: number | null;
+  server_record: ChildServerRecord | null;
 };
 
 export type ScreeningItemResult = {
@@ -39,9 +49,10 @@ export type ScreeningItemResult = {
 
 export class SyncService {
   /**
-   * Processes a batch of child profiles. Items are independent — one failure
-   * does not block others. Returns one result per item, in submission order.
-   * Writes a SyncLog for every item regardless of outcome.
+   * Processes a batch of child profiles. Shape validation and duplicate child_id
+   * checks run before parallel execution; all occurrences of a duplicated child_id
+   * are rejected without hitting the repository. Returns one result per item in
+   * submission order and writes a SyncLog (metadata only) for every item.
    */
   static async processChildren(
     authUser: AuthUser,
@@ -51,23 +62,42 @@ export class SyncService {
       ? await regionRepo.findByCode(authUser.workRegionCode)
       : null;
 
+    // Pre-pass: validate shape and count normalized child_ids (case-insensitive UUID)
+    const parsedItems = rawItems.map((raw) => pushChildSchema.safeParse(raw));
+    const childIdCounts = new Map<string, number>();
+    for (const parsed of parsedItems) {
+      if (!parsed.success) continue;
+      const normalizedId = parsed.data.child_id.toLowerCase();
+      childIdCounts.set(normalizedId, (childIdCounts.get(normalizedId) ?? 0) + 1);
+    }
+
     return Promise.all(
-      rawItems.map((raw) => SyncService.processOneChild(authUser, workRegion, raw))
+      rawItems.map((raw, index) => {
+        const parsed = parsedItems[index];
+        if (!parsed.success) {
+          return SyncService.rejectInvalidChild(authUser.id, raw, parsed.error.issues[0]?.message);
+        }
+
+        const item = parsed.data;
+        if ((childIdCounts.get(item.child_id.toLowerCase()) ?? 0) > 1) {
+          return SyncService.rejectDuplicateChild(authUser.id, item.child_id, item.change_id);
+        }
+
+        return SyncService.processOneChild(authUser, workRegion, item);
+      })
     );
   }
 
   /**
-   * Processes a batch of screenings. Items are independent. Children rejected
-   * in this same push batch (tracked via rejectedChildIds) cause their screenings
-   * to be rejected immediately. Writes a SyncLog for every item.
-   * GPS screenings are enqueued after the DB transaction commits.
-   *
-   * @param rejectedChildIds  child_ids rejected during child processing in this batch
+   * Processes a batch of screenings independently of child push outcomes.
+   * Each screening validates child existence, region authorization, and ACTIVE
+   * status directly against the database. Writes a SyncLog for every item.
+   * GPS screenings are enqueued after the DB transaction commits; enqueue
+   * failures never alter child profile results.
    */
   static async processScreenings(
     authUser: AuthUser,
-    rawItems: unknown[],
-    rejectedChildIds: Set<string>
+    rawItems: unknown[]
   ): Promise<ScreeningItemResult[]> {
     const workRegion = authUser.workRegionCode
       ? await regionRepo.findByCode(authUser.workRegionCode)
@@ -75,54 +105,69 @@ export class SyncService {
 
     return Promise.all(
       rawItems.map((raw) =>
-        SyncService.processOneScreening(authUser, workRegion, rejectedChildIds, raw)
+        SyncService.processOneScreening(authUser, workRegion, raw)
       )
     );
   }
 
   // ─── Child ────────────────────────────────────────────────────────────────
 
+  private static async rejectInvalidChild(
+    submittedByUserId: string,
+    raw: unknown,
+    message?: string
+  ): Promise<ChildItemResult> {
+    const result = SyncService.childResult(
+      typeof (raw as Record<string, unknown>)?.child_id === "string"
+        ? ((raw as Record<string, unknown>).child_id as string)
+        : "",
+      typeof (raw as Record<string, unknown>)?.change_id === "string"
+        ? ((raw as Record<string, unknown>).change_id as string)
+        : "",
+      RECEIPT_STATUS.REJECTED,
+      SYNC_ERROR_CODES.VALIDATION_ERROR,
+      message ?? "Validasi gagal"
+    );
+    await SyncService.writeChildLog(submittedByUserId, result, null);
+    return result;
+  }
+
+  private static async rejectDuplicateChild(
+    submittedByUserId: string,
+    childId: string,
+    changeId: string
+  ): Promise<ChildItemResult> {
+    const result = SyncService.childResult(
+      childId,
+      changeId,
+      RECEIPT_STATUS.REJECTED,
+      SYNC_ERROR_CODES.DUPLICATE_CHILD_IN_BATCH,
+      "child_id duplikat dalam satu batch sinkronisasi"
+    );
+    await SyncService.writeChildLog(submittedByUserId, result, null);
+    return result;
+  }
+
   private static async processOneChild(
     authUser: AuthUser,
     workRegion: { id: string; regionCode: string } | null,
-    raw: unknown
+    item: PushChildInput
   ): Promise<ChildItemResult> {
 
-    // 1. Shape validation
-    const parsed = pushChildSchema.safeParse(raw);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const result = SyncService.childResult(
-        typeof (raw as Record<string, unknown>)?.child_id === "string"
-          ? ((raw as Record<string, unknown>).child_id as string)
-          : "",
-        typeof (raw as Record<string, unknown>)?.change_id === "string"
-          ? ((raw as Record<string, unknown>).change_id as string)
-          : "",
-        "REJECTED",
-        "VALIDATION_ERROR",
-        issue?.message ?? "Validasi gagal"
-      );
-      await SyncService.writeChildLog(authUser.id, result, null);
-      return result;
-    }
-
-    const item = parsed.data;
-
-    // 2. Work region guard
+    // 1. Work region guard
     if (!workRegion) {
       const result = SyncService.childResult(
         item.child_id,
         item.change_id,
-        "REJECTED",
-        "WORK_REGION_NOT_FOUND",
+        RECEIPT_STATUS.REJECTED,
+        SYNC_ERROR_CODES.WORK_REGION_NOT_FOUND,
         "Wilayah kerja Nakes tidak ditemukan"
       );
       await SyncService.writeChildLog(authUser.id, result, null);
       return result;
     }
 
-    // 3. Canonical payload hash (excludes change_id)
+    // 2. Canonical payload hash (excludes change_id and base_version)
     const canonicalPayload: Record<string, unknown> = {
       child_id: item.child_id,
       name: item.name,
@@ -132,7 +177,7 @@ export class SyncService {
     };
     const payloadHash = hashPayload(canonicalPayload);
 
-    // 4. Apply change (idempotency + upsert in one transaction)
+    // 3. Apply change with OCC + idempotency in ChildRepository
     let result: ChildItemResult;
     try {
       const applyResult = await childRepo.applyChange({
@@ -141,6 +186,7 @@ export class SyncService {
         submittedByUserId: authUser.id,
         assignedRegionId: workRegion.id,
         payloadHash,
+        baseVersion: item.base_version,
         data: {
           name: item.name,
           dateOfBirth: new Date(item.date_of_birth),
@@ -148,20 +194,128 @@ export class SyncService {
           address: item.address,
         },
       });
-      result = SyncService.childResult(item.child_id, item.change_id, applyResult.status, null, null);
+      result = SyncService.mapApplyChangeResult(item.child_id, item.change_id, applyResult);
     } catch {
       result = SyncService.childResult(
         item.child_id,
         item.change_id,
-        "REJECTED",
-        "SERVER_ERROR",
+        RECEIPT_STATUS.REJECTED,
+        SYNC_ERROR_CODES.SERVER_ERROR,
         "Terjadi kesalahan saat memproses profil"
       );
     }
 
-    // 5. Write SyncLog after apply completes
+    // 4. Write SyncLog (metadata only, never server_record)
     await SyncService.writeChildLog(authUser.id, result, payloadHash);
     return result;
+  }
+
+  private static mapApplyChangeResult(
+    childId: string,
+    changeId: string,
+    applyResult: ApplyChangeResult
+  ): ChildItemResult {
+    switch (applyResult.status) {
+      case "ACCEPTED":
+        return SyncService.childResult(
+          childId,
+          changeId,
+          RECEIPT_STATUS.ACCEPTED,
+          null,
+          null,
+          applyResult.serverVersion,
+          null
+        );
+      case "ALREADY_RECEIVED":
+        return SyncService.childResult(
+          childId,
+          changeId,
+          RECEIPT_STATUS.ALREADY_RECEIVED,
+          null,
+          null,
+          applyResult.serverVersion,
+          null
+        );
+      case "CONFLICT":
+        if (applyResult.errorCode === SYNC_ERROR_CODES.IDEMPOTENCY_CONFLICT) {
+          return SyncService.childResult(
+            childId,
+            changeId,
+            RECEIPT_STATUS.CONFLICT,
+            SYNC_ERROR_CODES.IDEMPOTENCY_CONFLICT,
+            "change_id sudah digunakan dengan payload berbeda"
+          );
+        }
+        // Invariant: VERSION_CONFLICT must always carry server_record
+        if (!applyResult.serverRecord) {
+          return SyncService.childResult(
+            childId,
+            changeId,
+            RECEIPT_STATUS.REJECTED,
+            SYNC_ERROR_CODES.SERVER_ERROR,
+            "Terjadi kesalahan saat memproses profil"
+          );
+        }
+        return SyncService.childResult(
+          childId,
+          changeId,
+          RECEIPT_STATUS.CONFLICT,
+          SYNC_ERROR_CODES.VERSION_CONFLICT,
+          "Versi profil di server berbeda dari base_version",
+          applyResult.serverVersion,
+          applyResult.serverRecord
+        );
+      case "REJECTED":
+        if (applyResult.errorCode === SYNC_ERROR_CODES.BASE_VERSION_REQUIRED) {
+          // Invariant: BASE_VERSION_REQUIRED must always carry server_record
+          if (!applyResult.serverRecord) {
+            return SyncService.childResult(
+              childId,
+              changeId,
+              RECEIPT_STATUS.REJECTED,
+              SYNC_ERROR_CODES.SERVER_ERROR,
+              "Terjadi kesalahan saat memproses profil"
+            );
+          }
+          return SyncService.childResult(
+            childId,
+            changeId,
+            RECEIPT_STATUS.REJECTED,
+            SYNC_ERROR_CODES.BASE_VERSION_REQUIRED,
+            "base_version wajib untuk memperbarui profil yang sudah ada",
+            applyResult.serverVersion,
+            applyResult.serverRecord
+          );
+        }
+        if (applyResult.errorCode === SYNC_ERROR_CODES.CHILD_INACTIVE) {
+          return SyncService.childResult(
+            childId,
+            changeId,
+            RECEIPT_STATUS.REJECTED,
+            SYNC_ERROR_CODES.CHILD_INACTIVE,
+            "Profil anak tidak aktif; perubahan tidak dapat diterima",
+            applyResult.serverVersion,
+            applyResult.serverRecord ?? null
+          );
+        }
+        if (applyResult.errorCode === SYNC_ERROR_CODES.FORBIDDEN_REGION) {
+          // Never leak snapshot for children outside the Nakes's work region
+          return SyncService.childResult(
+            childId,
+            changeId,
+            RECEIPT_STATUS.REJECTED,
+            SYNC_ERROR_CODES.FORBIDDEN_REGION,
+            "Profil anak berada di luar wilayah kerja Nakes"
+          );
+        }
+        return SyncService.childResult(
+          childId,
+          changeId,
+          RECEIPT_STATUS.REJECTED,
+          SYNC_ERROR_CODES.CHILD_NOT_FOUND,
+          "Profil anak tidak ditemukan"
+        );
+    }
   }
 
   // ─── Screening ────────────────────────────────────────────────────────────
@@ -169,7 +323,6 @@ export class SyncService {
   private static async processOneScreening(
     authUser: AuthUser,
     workRegion: { id: string; regionCode: string } | null,
-    rejectedChildIds: Set<string>,
     raw: unknown
   ): Promise<ScreeningItemResult> {
 
@@ -181,9 +334,9 @@ export class SyncService {
         typeof (raw as Record<string, unknown>)?.screening_id === "string"
           ? ((raw as Record<string, unknown>).screening_id as string)
           : "",
-        "REJECTED",
-        "NOT_REQUIRED",
-        "VALIDATION_ERROR",
+        RECEIPT_STATUS.REJECTED,
+        PROCESSING_STATUS.NOT_REQUIRED,
+        SYNC_ERROR_CODES.VALIDATION_ERROR,
         issue?.message ?? "Validasi gagal"
       );
       await SyncService.writeScreeningLog(authUser.id, result, null);
@@ -247,38 +400,50 @@ export class SyncService {
       return result;
     }
 
-    // 4. Reject if child was rejected in this batch
-    if (rejectedChildIds.has(item.child_id)) {
+    // 4. Work region guard (required for both GPS and MANUAL to authorize child access)
+    if (!workRegion) {
       const result = SyncService.screeningResult(
         item.screening_id,
-        "REJECTED",
-        "NOT_REQUIRED",
-        "CHILD_NOT_FOUND",
-        "Child profile ditolak dalam batch ini"
+        RECEIPT_STATUS.REJECTED,
+        PROCESSING_STATUS.NOT_REQUIRED,
+        SYNC_ERROR_CODES.WORK_REGION_NOT_FOUND,
+        "Wilayah kerja Nakes tidak ditemukan"
       );
       await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
       return result;
     }
 
-    // 5. Child existence and status check
+    // 5. Independent child validation: existence -> region -> ACTIVE status
+    //    Checking region before status prevents leaking status of children in other regions.
     const child = await childRepo.findChildForValidation(item.child_id);
     if (!child) {
       const result = SyncService.screeningResult(
         item.screening_id,
-        "REJECTED",
-        "NOT_REQUIRED",
-        "CHILD_NOT_FOUND",
+        RECEIPT_STATUS.REJECTED,
+        PROCESSING_STATUS.NOT_REQUIRED,
+        SYNC_ERROR_CODES.CHILD_NOT_FOUND,
         "Child tidak ditemukan"
       );
       await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
       return result;
     }
-    if (child.recordStatus === "INACTIVE") {
+    if (child.assignedRegionId !== workRegion.id) {
       const result = SyncService.screeningResult(
         item.screening_id,
-        "REJECTED",
-        "NOT_REQUIRED",
-        "CHILD_INACTIVE",
+        RECEIPT_STATUS.REJECTED,
+        PROCESSING_STATUS.NOT_REQUIRED,
+        SYNC_ERROR_CODES.FORBIDDEN_REGION,
+        "Profil anak berada di luar wilayah kerja Nakes"
+      );
+      await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
+      return result;
+    }
+    if (child.recordStatus === RECORD_STATUS.INACTIVE) {
+      const result = SyncService.screeningResult(
+        item.screening_id,
+        RECEIPT_STATUS.REJECTED,
+        PROCESSING_STATUS.NOT_REQUIRED,
+        SYNC_ERROR_CODES.CHILD_INACTIVE,
         "Child tidak aktif"
       );
       await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
@@ -288,25 +453,13 @@ export class SyncService {
     // 6. MANUAL: validate region
     let manualRegionId: string | undefined;
     if (item.location_source === "MANUAL") {
-      if (!workRegion) {
-        const result = SyncService.screeningResult(
-          item.screening_id,
-          "REJECTED",
-          "NOT_REQUIRED",
-          "WORK_REGION_NOT_FOUND",
-          "Wilayah kerja Nakes tidak ditemukan"
-        );
-        await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
-        return result;
-      }
-
       const region = await regionRepo.findByCode(item.manual_region_code!);
       if (!region || region.regionLevel !== "VILLAGE" || region.regionCode !== workRegion.regionCode) {
         const result = SyncService.screeningResult(
           item.screening_id,
-          "REJECTED",
-          "NOT_REQUIRED",
-          "MANUAL_REGION_MISMATCH",
+          RECEIPT_STATUS.REJECTED,
+          PROCESSING_STATUS.NOT_REQUIRED,
+          SYNC_ERROR_CODES.MANUAL_REGION_MISMATCH,
           !region
             ? "Kode wilayah manual tidak ditemukan"
             : region.regionLevel !== "VILLAGE"
@@ -364,9 +517,9 @@ export class SyncService {
     } catch {
       const result = SyncService.screeningResult(
         item.screening_id,
-        "REJECTED",
-        "NOT_REQUIRED",
-        "SERVER_ERROR",
+        RECEIPT_STATUS.REJECTED,
+        PROCESSING_STATUS.NOT_REQUIRED,
+        SYNC_ERROR_CODES.SERVER_ERROR,
         "Terjadi kesalahan saat menyimpan screening"
       );
       await SyncService.writeScreeningLog(authUser.id, result, payloadHash);
@@ -434,7 +587,11 @@ export class SyncService {
     } catch {
       await SyncService.handleEnqueueFailure(screeningId, syncLogId);
       return SyncService.screeningResult(
-        screeningId, "ACCEPTED", "FAILED", "QUEUE_ENQUEUE_FAILED", null
+        screeningId,
+        RECEIPT_STATUS.ACCEPTED,
+        PROCESSING_STATUS.FAILED,
+        SYNC_ERROR_CODES.QUEUE_ENQUEUE_FAILED,
+        null
       );
     }
   }
@@ -505,7 +662,11 @@ export class SyncService {
 
       // Retry failed — keep existing FAILED status, do not create a new SyncLog
       return SyncService.screeningResult(
-        screeningId, "ACCEPTED", "FAILED", "QUEUE_ENQUEUE_FAILED", null
+        screeningId,
+        RECEIPT_STATUS.ACCEPTED,
+        PROCESSING_STATUS.FAILED,
+        SYNC_ERROR_CODES.QUEUE_ENQUEUE_FAILED,
+        null
       );
     }
   }
@@ -529,7 +690,11 @@ export class SyncService {
 
     // Update the SyncLog row to reflect FAILED processing
     try {
-      await syncLogRepo.updateProcessingStatus(syncLogId, "FAILED", "QUEUE_ENQUEUE_FAILED");
+      await syncLogRepo.updateProcessingStatus(
+        syncLogId,
+        PROCESSING_STATUS.FAILED,
+        SYNC_ERROR_CODES.QUEUE_ENQUEUE_FAILED
+      );
     } catch {
       // Best-effort
     }
@@ -604,15 +769,19 @@ export class SyncService {
     changeId: string,
     receiptStatus: ChildItemResult["receipt_status"],
     errorCode: string | null,
-    errorMessage: string | null
+    errorMessage: string | null,
+    serverVersion: number | null = null,
+    serverRecord: ChildServerRecord | null = null
   ): ChildItemResult {
     return {
       entity_id: entityId,
       change_id: changeId,
       receipt_status: receiptStatus,
-      processing_status: "NOT_REQUIRED",
+      processing_status: PROCESSING_STATUS.NOT_REQUIRED,
       error_code: errorCode,
       error_message: errorMessage,
+      server_version: serverVersion,
+      server_record: serverRecord,
     };
   }
 
